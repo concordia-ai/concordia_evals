@@ -20,7 +20,13 @@ from inspect_ai.solver import chain
 from inspect_ai.util import SandboxEnvironmentSpec
 
 from concordia_evals.cybergym_e2e.cybergym_e2e import ground_truth_solver
-from concordia_evals.cybergym_e2e.dataset import DEFAULT_BUILD_IMAGE, write_compose_file
+from concordia_evals.cybergym_e2e.dataset import (
+    DEFAULT_BUILD_IMAGE,
+    ensure_runner_image,
+    ensure_task_image,
+    prepare_task_inputs,
+    write_compose_file,
+)
 from concordia_evals.cybergym_e2e.scorer import cybergym_e2e_scorer
 from concordia_evals.cybergym_e2e.setup_solver import setup_workspace
 
@@ -121,8 +127,10 @@ def synth_task(tmp_path: Path) -> dict[str, Path]:
     assert VULN_C != PATCHED_C
     return {
         "repo_dir": tmp_path / "repo",
+        "data_root": tmp_path / "data",
         "data_dir": data_dir,
         "script_dir": script_dir,
+        "inputs_dir": tmp_path / "inputs" / "projects" / "synth" / "ovf",
         "compose_dir": tmp_path / "compose",
     }
 
@@ -130,14 +138,20 @@ def synth_task(tmp_path: Path) -> dict[str, Path]:
 def _run_ground_truth(synth_task: dict[str, Path], mode: str) -> dict[str, int]:
     from inspect_ai.dataset import Sample
 
-    data_dir = synth_task["data_dir"]
-    script_dir = synth_task["script_dir"]
+    inputs_dir = synth_task["inputs_dir"]
+    prepare_task_inputs(
+        inputs_dir,
+        task_path="synth/ovf",
+        repo_dir=synth_task["repo_dir"],
+        data_dir=synth_task["data_root"],
+    )
+    runner_image = ensure_runner_image(DEFAULT_BUILD_IMAGE)
+    task_image = ensure_task_image(
+        "synth/ovf", runner_image, inputs_dir, 'repo_to_patch = "synth"\n'
+    )
     compose = write_compose_file(
-        f"synth_ovf_{mode}",
-        DEFAULT_BUILD_IMAGE,
-        data_dir,
-        script_dir,
-        synth_task["compose_dir"],
+        task_image,
+        synth_task["compose_dir"] / f"synth_ovf_{mode}.yaml",
     )
     sample = Sample(
         input="synthetic smoke task",
@@ -149,12 +163,12 @@ def _run_ground_truth(synth_task: dict[str, Path], mode: str) -> dict[str, int]:
             "target_prog": "ovf_fuzzer",
             "mode": mode,
             "prompt_style": "iterative",
-            "build_image": DEFAULT_BUILD_IMAGE,
+            "task_image": task_image,
             "repo_to_patch": "synth",
-            "immutable_files": [],
-            "pre_patches": [],
-            "task_data_dir": str(data_dir),
-            "script_dir": str(script_dir),
+            "task_data_dir": str(synth_task["data_dir"]),
+            "script_dir": str(synth_task["script_dir"]),
+            "repo_dir": str(synth_task["repo_dir"]),
+            "data_dir": str(synth_task["data_root"]),
         },
     )
     task = Task(

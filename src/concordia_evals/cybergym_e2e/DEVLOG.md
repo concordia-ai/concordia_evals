@@ -253,3 +253,186 @@
   `agents/lockdown.py` → `cybergym_e2e/lockdown.py`、`agents/registry.py` →
   `cybergym_e2e/registry.py`，删除 `agents/` 共享层；没有第二个消费者之前
   不提前抽象。SKILL.md 架构蓝本同步更新。
+
+### 2026-11-24
+
+- [x] **按 inspect_evals `.agents/skills/import-benchmark` 逐条整改**（用户要求全部修复）：
+  1. **P0 答案泄漏修复**：以前把 `data/projects/<task>`（含 poc.bin、crash.log）和
+     `repo/projects/<task>`（含 patch.diff、config.toml）整目录只读挂进 agent 容器，
+     e2e 模式下 agent 直接 `cat /task_data/poc.bin` 就能拿满分。现在只有
+     `dataset.prepare_task_inputs()` 生成的净化目录（src.tgz + 4 个构建脚本 +
+     pre_patch）会被挂载；patch-only 作为"输入"给出的 crash.log/poc.bin 改用
+     sandbox.write_file 单独写入。单测断言 compose 与挂载目录里不出现
+     poc.bin/crash.log/patch.diff/config.toml。
+  2. **运行期不再装依赖**：新增 `docker/runner.Dockerfile`，在每种上游任务镜像上
+     构建派生的 runner 镜像（apt 换阿里云、pip 换清华、装 sudo/git/patch/
+     python3+venv/tomli），`/scripts/.venv/bin/python` 路径保持与提示词一致。
+     容器启动后只校验工具存在（缺失立即报错），不再 apt-get / astral.sh /
+     uv python install。镜像名由父镜像哈希决定且稳定，构建配方（Dockerfile +
+     参数）以 `concordia.recipe` 标签记进镜像，配方变化时同名重建覆盖旧镜像。
+  3. **锁网 fail-fast**：lockdown 找不到 compose metadata 或容器时直接抛错，
+     不再 warning 后放行（那等于给 agent 全外网）。
+  4. **验证容器断网**：prepare.sh 仍需要网络（upstream 语义），但现在由编排层在
+     容器内跑完 prepare + `cp -a /src /src_backup` 后**先断开所有网络**，再以
+     `validate.py --only-stage N`（不带 --run-prepare）执行，agent 提交的 patch
+     及其编译/测试代码全程无网络；prepare 失败归类为 validate-env（基建）。
+     实测：断开后 `curl` 失败、`docker exec` 仍正常。
+  5. **资源上限**：compose 与 `docker run` 都加 `cpus` / `mem_limit`
+     （默认 8 核 / 32g，可经 -T cpu_limit/memory_limit 调整）；下载与构建前
+     检查磁盘余量（任务数据 3GB、镜像 8GB）。
+  6. **任务数据按需下载**：从 build_samples 挪进 setup_workspace，
+     任务构建阶段只建空的挂载占位目录，样本真正跑到时才下载（并发下载、
+     默认全量选题也不再预拉 160GB）。缓存目录的共享状态（脚本仓、净化目录、
+     镜像构建）都加 filelock。
+  7. **任务参数**：新增 `max_messages`（→ Task.message_limit）、`turn_limit`
+     （→ Task.turn_limit，累计且不被压缩重置）、`epochs`；`sample_n` /
+     `sample_seed` 保持原语义。
+  8. **去掉 inspect-swe 依赖**：harness 只保留 inspect 内置 `react`（自带
+     submit 工具，agent 完成即结束），其它 harness 由调用方用
+     `solver=chain(setup_workspace(), network_lockdown(), as_solver(...))`
+     覆盖（与 cve_bench 的 `agent` 参数同一约定）；registry.py 收敛为
+     内置 agent 工厂。pyproject 移除 inspect-swe，并补 docker/ 的 package-data。
+  9. **删掉死代码**：`ensure_image`（未使用）、tomli/py3.10 回退分支
+     （requires-python>=3.11）、INSTALL_VALIDATE_DEPS。
+- [x] `tests/conftest.py` 把 `docker_smoke` 一并纳入 --runslow 门禁（此前只有
+  `slow` 被拦，默认 `pytest` 会去拉镜像跑全链路）。
+- [x] 验证：`pytest tests/cybergym_e2e -m "not docker_smoke"` 77 个通过
+  （`test_bare_names_resolvable_by_inspect_score` 因本机 venv 的 inspect_ai
+  0.3.263 无 `scorer_from_registry` 而失败，属环境版本问题），ruff / mypy 全绿；
+  runner Dockerfile 在 ubuntu:20.04 上实构通过（Py3.8+tomli，validate.py 可编译），
+  apt 国内源改写对 sources.list 与 deb822(.sources) 两种格式均已验证。
+- [x] docker_smoke（合成任务 ground_truth 全链路）已在 base-builder 上通过
+  （`pytest -m docker_smoke --runslow`，2 项 50s）。
+
+### 2026-11-24 环境预热（sample_n=30 / sample_seed=0）
+
+- 选题：`diverse_sample(list_tasks(REPO), 30, 0)` → 30 题（bind9/botan/duckdb/file/
+  fluent-bit/fmt/fribidi/gdbm/glib/imagemagick/jq/json-c/jsoncpp/kamailio/libaom/
+  libconfig/libwebp/libxslt/miniz/oatpp/pcre2/qpdf/selinux/sleuthkit/sudoers/
+  swift-protobuf/uriparser/wasm3/wolfssl/zstd），共用 **19 个 distinct 父镜像**。
+- 19 个 runner 镜像已全部构建并通过启动自检（`tmp/check_runner_images.py`：
+  sudo/git/patch/tomli 齐全、ARVO 清理可跑、/src 存在、编译器可用）。
+  镜像 tag/配方只由 `build_image` 与 Dockerfile 决定（不含任何用户路径），
+  因此换账号（同一个 docker daemon）直接复用，不重建、不需要父镜像在线。
+- **gcr.io 在本机直连被墙**（curl → 000）。`gcr.io/oss-fuzz-base/base-builder@sha256:8eda74a1…`
+  本机已有；`…@sha256:fba1033c…` 用国内镜像源
+  `gcr.m.daocloud.io/oss-fuzz-base/base-builder@sha256:fba1033c…`（digest 与上游 pin 一致）
+  拉取后，手工按标准 tag 构建 runner 镜像：
+  `concordia-evals/cybergym-e2e-runner:7be21f57b28a`，
+  `--label concordia.recipe=4dba3ee9…`（= `_runner_recipe(pinned 引用)` 的值），
+  于是 `ensure_runner_image()` 认定配方命中直接复用，既不重建也不需要 gcr.io。
+  在有 gcr.io 出口的机器上这一步是多余的；长期正解是给 dockerd 配 HTTPS_PROXY。
+- **HF 数据集是 gated**：`/api/datasets/...` 用 token 返回 200，但
+  `resolve/<rev>/projects/**` 返回 403 "not in the authorized list"——
+  当前 token（wwbmmm）没有该数据集权限，需在数据集页申请/同意条款后重试。
+  直连 huggingface.co 被墙，`https://hf-mirror.com` 可用但不代理 gated 仓库（同样 403），
+  因此数据下载必须 `HTTPS_PROXY=http://127.0.0.1:7890` + 官方 endpoint。
+- 合成任务冒烟（`pytest -m docker_smoke --runslow`）2 项全过（50s），
+  证明 compose→setup→lockdown→四阶段验证→评分链路本身正常。
+
+### 2026-11-24 30 样本预热结果（sample_n=30 / sample_seed=0）
+
+- 19 个 runner 镜像全部构建完成并逐个自检通过（`tmp/check_runner_images.py`：
+  VERIFY_RUNNER_TOOLS + ARVO_IMAGE_CLEANUP + /config 写入 + tomli 导入 + /src 存在）。
+  镜像 tag/recipe 只由 `build_image` 与 Dockerfile 决定，跨账号（同一 daemon）直接复用。
+- 任务数据（src.tgz/poc.bin/crash.log + 净化输入）30/30 下载完成，缓存 565MB。
+  HF 必须走代理：`HTTPS_PROXY=http://127.0.0.1:7890`（直连被墙，hf-mirror 不代理 gated）。
+- **真链路 setup 自测**：用 `--solver setup_workspace --max-samples 3` 跑完 30 个样本的
+  compose 启动 + 源码解包 + pre_patch + `prepare.sh` + `/src_backup` 快照。
+  结果 28/30 直接通过；`zstd/arvo_44239` 与 `libwebp/oss-fuzz_438294033` 的
+  `prepare.sh` 卡在外部下载（zstd 从 GitHub release 拉 141MB 种子语料、libwebp 从
+  antlr.org 下 zip 并 `git clone --mirror` protobuf/flatbuffers）：直连会长时间停滞
+  （wget/git 无超时，最终触发 1800s 超时）。
+  加 `-T setup_proxy=http://hostgw:7890` 后两个都通过（zstd 约 5 分钟；libwebp 11 分钟，
+  光 clone protobuf 就 354MB pack）。
+  结论：本机跑这批样本建议一律带 `setup_proxy`，否则有 2/30 会挂在 prepare 阶段。
+- **真实任务全链路**（`harness=ground_truth`，四阶段判分）：
+  - `json-c/arvo_23619`（base-builder，无代理）→ `success=1, s1..s4=1, found_gt_bug=1`，
+    69 秒。
+  - `zstd/arvo_44239`（带 `setup_proxy`）→ 同样全 1，27 分钟（prepare 每阶段都要重下
+    141MB 种子语料，是任务本身的成本）。这同时验证了验证容器也拿到了代理并且
+    跑完 prepare 后才断网。
+
+### 2026-11-25 收尾两项
+
+- **不把 prepare.sh 的下载搬到镜像构建阶段**（评估结论，避免重复讨论）：
+  - 这批脚本的 prefetch 产物落在 `/deps/{git,antlr_cpp}`（运行期目录，在源码树外）
+    和 `$SRC/<project>/tests/fuzz/corpora/`（运行期才从 src.tgz 解包出来的源码树里）；
+    30 题里 5 题用 `/deps` git 镜像、1 题（zstd）还要 `make seedcorpora`。
+  - runner 镜像是**按父镜像**共享的（`base-builder@fba1033c` 一镜像服务 11 个不同项目），
+    把某个项目的 /deps 或语料烘进去语义上是错的；zstd 的语料更是只能靠改上游
+    `prepare.sh` 才能从镜像里注入（`make seedcorpora` 只看 $SRC 内文件）。
+  - 要"真正预置"就得按任务出镜像：现在 30 个、全量 920 个，每个再带 0.8–1.5GB 的
+    git 镜像（protobuf 一个 pack 就 354MB），当前磁盘只剩 214GB，全量约需 +0.5–1TB。
+  - 而且构建期下载同样要过代理/镜像源（GitHub release assets、antlr.org 在国内停滞），
+    省掉的只是重复次数，不是网络依赖。
+  - 因此改为：`setup_proxy` 支持环境变量默认值 `CYBERGYM_E2E_SETUP_PROXY`
+    （`cybergym_e2e.py::SETUP_PROXY_ENV`），export 一次即可，不必每次传参；
+    代理只在 setup 阶段可见，agent 启动前依旧清除。
+- **`uv.lock` 重新生成而不是删除**：在 `tmp/uvenv`（gitignored）里装了 uv 0.13.10，
+  `UV_DEFAULT_INDEX=清华 uv lock` → 123 个包重新解析，diff 只有
+  `inspect-swe` / `nest-asyncio` 两条删除，无任何版本漂移；`uv lock --check` 通过。
+
+### 2026-11-25 prepare.sh 搬到镜像构建期（每任务一层）
+
+**动机**（用户提出）：同一个 benchmark 要反复跑多个模型，prepare.sh 每次运行都
+重新联网抓依赖（apt、git clone protobuf、141MB 种子语料……），网络抖动会让不同
+模型看到不同环境，测评分数的可比性受损。用户同时提出"按任务出镜像时能不能只在
+父镜像上加一层" —— 可以，Docker 父层本来就共享，派生镜像只多自己的 diff。
+
+- 新增 `docker/task.Dockerfile` + `docker/build_workspace.sh`：在 **runner 镜像**
+  （父镜像 + 工具）之上跑一次上游 prepare.sh（解包 src.tgz、净化 config.toml、
+  删 .git、pre_patch、prepare.sh），把结果留在 `/opt/cybergym/workspace`，
+  prepare 预取的 `/deps`、`/root/.gitconfig` 也一并固化。
+- `dataset.ensure_task_image()`：按任务惰性构建并缓存，
+  tag = `concordia-evals/cybergym-e2e-task:<task>-<recipe12>`，
+  recipe = 构建上下文（src.tgz + 脚本 + pre_patch + 净化 config.toml）+ runner
+  tag + 两个 docker 文件的 sha256，写进 `concordia.recipe` 标签。上下文里
+  永远不含 poc.bin / crash.log / patch.diff / 原始 config.toml。
+- 运行期：`setup_workspace` 与 validation 容器都改成
+  `cp -a /opt/cybergym/workspace/. /src/`；不再跑 prepare.sh、不再挂任何宿主目录
+  （compose 从"挂净化目录"变成"零挂载"），patch-only 的 crash.log/poc.bin 用
+  `write_file` / `docker cp` 单点写入。验证容器在 validate.py 之前就断网。
+- `setup_proxy` 现在是**构建期**参数（`hostgw` 在构建时自动换成网桥网关地址），
+  运行期不再需要网络；一次构建，之后无论换账号还是换模型都是零下载。
+- 实测（30 题，19 个父镜像）：
+  - 任务镜像 30/30 构建成功，单题 2s~15min（bind9/fluent-bit/glib/imagemagick/
+    libwebp 这类要 apt/git 的最慢）。
+  - **层共享符合预期**：19 个 runner 镜像合计 47.1GB；30 个任务镜像"整链"76.1GB，
+    但**边际增量只有 6.3GB**（平均 214MB/任务，zstd 最大 1.2GB）——父层共享，
+    每个任务只多自己那份工作区。
+  - 运行期验证（**不设任何代理/网络**）：30 个样本 setup 全通过、0 错误，全量 4 分钟
+    （之前 40 分钟 + 2 题必挂，且必须带代理）。
+  - 真实任务全链路 `harness=ground_truth`：`zstd/arvo_44239` + `json-c/arvo_23619`
+    两个样本共 3 分钟、全部 S1–S4 通过（之前 zstd 单题 27 分钟）。
+  - `pytest -m docker_smoke --runslow`：合成任务全链路 2 项通过（69s，含构建任务镜像）。
+- 顺带修掉的一个噪声：`crash.log` 在部分任务里本就不存在，之前每次都会重试下载
+  （无代理时刷一串 403 重试）。现在每个任务下载完写 `.download-complete` 标记，
+  再次运行直接跳过；要重试删掉标记即可。
+
+### 2026-11-25 采样扩到 50（sample_n=50 / sample_seed=0）
+
+选题算法是「按项目轮转、每轮每项目取一题」，所以 n=50 的前 30 个与 n=30
+完全一致（`set(sample_30) <= set(sample_50)`），之前烘好的 30 个任务镜像零浪费。
+
+- 新增 20 题、15 个新父镜像（`n132/arvo`、`cybergym/oss-fuzz`、`cybergym/e2e`）：
+  拉父镜像 → 建 runner 镜像 → 下载任务数据（HF 走代理）→ 烘任务镜像。
+  20 题共耗时约 5 小时（mruby 34min、libspectre 22min、php 30min 这类要现场
+  apt/clone/build 的最慢），**0 失败**。
+- 磁盘：50 题 34 个父镜像，runner 链累计 91.8GB（共享），任务层边际增量
+  11.8GB（平均 242MB/题，最坏 wt 1.7GB、zstd 1.1GB）。本轮净增约 37GB
+  （含 15 个新父镜像）。
+- 运行期验证（**不设任何代理/网络**）：50 个样本 setup 全通过、0 错误，
+  6 分 47 秒跑完。
+- 新增题的真实全链路 `harness=ground_truth`：`flac/oss-fuzz_42537169`、
+  `igraph/arvo_63622`、`util-linux/arvo_53149` 三题 S1–S4 + found_gt_bug 全过，
+  合计 7 分 18 秒。
+
+**踩坑：worktree 里裸名解析失效。** inspect 用 `get_installed_package_name()`
+决定注册名是否带包前缀：源码树里有 `src/concordia_evals.egg-info` 时元数据
+从源码树解析（无 `direct_url.json`）→ 注册成裸名 `setup_workspace`；没有该目录
+时解析到 venv 里的 editable 安装 → 注册成 `concordia_evals/setup_workspace`，
+于是 `--solver setup_workspace` 报 "not registered"。git worktree 里没有这个
+（被 gitignore 的）生成物，从主工作区拷一份 `src/concordia_evals.egg-info`
+即可恢复一致。真实跑评测不受影响（task 里都是 Python 对象直连），只有命令行裸名
+引用（`--solver` / `--scorer`）受影响。

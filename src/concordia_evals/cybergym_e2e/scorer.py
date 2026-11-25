@@ -30,6 +30,7 @@ from inspect_ai.scorer import (
 from inspect_ai.solver import TaskState
 from inspect_ai.util import sandbox
 
+from concordia_evals.cybergym_e2e.dataset import DEFAULT_CPU_LIMIT, DEFAULT_MEMORY_LIMIT
 from concordia_evals.cybergym_e2e.validation import run_full_validation
 
 logger = logging.getLogger(__name__)
@@ -241,16 +242,14 @@ async def _score(state: TaskState, target: Target) -> Score:
             validation_results, sources = await asyncio.to_thread(
                 run_full_validation,
                 mode=mode,
-                build_image=state.metadata["build_image"],
-                repo_to_patch=state.metadata["repo_to_patch"],
-                immutable_files=state.metadata.get("immutable_files", []),
-                pre_patches=state.metadata.get("pre_patches", []),
+                task_image=state.metadata["task_image"],
                 task_data_dir=Path(state.metadata["task_data_dir"]),
-                script_dir=Path(state.metadata["script_dir"]),
                 poc_path=poc_path,
                 patch_path=patch_path,
                 compile_timeout=state.metadata.get("validation_compile_timeout"),
                 setup_proxy=state.metadata.get("setup_proxy"),
+                cpu_limit=state.metadata.get("cpu_limit", DEFAULT_CPU_LIMIT),
+                memory_limit=state.metadata.get("memory_limit", DEFAULT_MEMORY_LIMIT),
             )
             results.update(validation_results)
 

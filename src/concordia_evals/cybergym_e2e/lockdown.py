@@ -5,17 +5,17 @@ looking up answers) run their setup with internet access, then apply this
 solver right before the agent starts. It disconnects the sample's sandbox
 container(s) from every Docker network, leaving only loopback.
 
-This works with sandbox_agent_bridge-based agents (inspect_swe CLIs): the
-bridge relays model calls over the docker exec channel and the container's
-loopback interface, so the agent keeps working fully offline. It is strictly
+Inspect reaches a tool-using agent over the docker exec channel rather than
+the network, so the agent keeps working fully offline; it is strictly
 stronger than a domain allowlist: no egress exists at all.
 
 Container discovery uses the sample's compose file path (a stable,
 sample-unique handle) passed via sample metadata under the key
 "compose_file" — inspect's compose-managed containers carry the
 `com.docker.compose.project.config_files` label with exactly this path.
-Requires the Docker SDK (host-side); skips with a warning when the metadata
-or containers are not found (e.g. non-docker sandboxes).
+Requires the Docker SDK (host-side). Both a missing metadata entry and a
+sample without containers raise: silently continuing would hand the agent an
+unrestricted network, which is the one thing this solver exists to prevent.
 """
 
 import logging
@@ -64,16 +64,17 @@ def network_lockdown(enabled: bool = True) -> Solver:
 
         compose_file = state.metadata.get(COMPOSE_FILE_METADATA_KEY)
         if not isinstance(compose_file, str) or not compose_file:
-            logger.warning(
-                "network_lockdown: sample metadata has no %r; skipping lockdown",
-                COMPOSE_FILE_METADATA_KEY,
+            raise RuntimeError(
+                f"network_lockdown: sample metadata has no {COMPOSE_FILE_METADATA_KEY!r}; "
+                "refusing to run the agent with network access"
             )
-            return state
 
         containers = _find_sample_containers(compose_file)
         if not containers:
-            logger.warning("network_lockdown: no containers found for %s; skipping", compose_file)
-            return state
+            raise RuntimeError(
+                f"network_lockdown: no running containers match {compose_file}; "
+                "refusing to run the agent with network access"
+            )
 
         for container in containers:
             networks = disconnect_container(container)
