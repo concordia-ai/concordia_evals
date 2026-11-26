@@ -436,3 +436,19 @@
 （被 gitignore 的）生成物，从主工作区拷一份 `src/concordia_evals.egg-info`
 即可恢复一致。真实跑评测不受影响（task 里都是 Python 对象直连），只有命令行裸名
 引用（`--solver` / `--scorer`）受影响。
+
+### 2026-11-26 setup_proxy 收窄到构建期；确认 turn_limit 可用
+
+- **`setup_proxy` 只对建镜像有用，运行期是死代码**：任务镜像烘好之后，agent 容器
+  和验证容器都不再联网（验证容器在 validate.py 之前就断网），所以把它从
+  `write_compose_file()`（compose 的 `HTTP_PROXY`/`hostgw:host-gateway`）、样本
+  metadata、`validation._start_validation_container()` 里全部删掉；只保留
+  `ensure_task_image()` 的构建期用法（首次用某题时 prepare.sh 抓 git/语料要它）。
+  删后真实链路复测 `json-c/arvo_23619`（ground_truth，无代理）：S1–S4 全过。
+- **`turn_limit` 本来就支持**（`-T turn_limit=N` → `Task.turn_limit`，README 参数表
+  里也有），这次补做验证而不是改代码：用 `react` + `as_solver` 起无限调用工具的
+  模型，`turn_limit=3` 时样本正好 3 个 assistant 轮次后停下，`limit=turn` 记录在
+  样本上、`error=None`、评测 status 仍是 success（提交物照常打分）。
+  对照 `turn_limit=None` 时同样的模型会一直跑到 `message_limit`。README 补了一句
+  与 harness 混跑时的建议：轮次预算用 `turn_limit`，`max_messages` 数的是 harness
+  的 transcript（按工具调用增长），不要拿它当轮次预算。

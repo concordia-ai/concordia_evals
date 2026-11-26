@@ -604,7 +604,6 @@ def write_compose_file(
     task_image: str,
     compose_file: Path,
     *,
-    setup_proxy: str | None = None,
     cpu_limit: float = DEFAULT_CPU_LIMIT,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
 ) -> str:
@@ -614,23 +613,12 @@ def write_compose_file(
     from the task image (/opt/cybergym/workspace), and the only ground-truth
     material a sample legitimately receives (patch-only's crash.log / poc.bin)
     is written in explicitly by setup_workspace(). No host path, no answers.
+
+    No proxy is configured either: prepare.sh runs at image build time, so the
+    run itself never needs the network (and network_lockdown takes egress away
+    before the agent starts).
     """
     extra_hosts_lines = '                  - "fate-suite.ffmpeg.org:127.0.0.1"'
-    if setup_proxy is not None:
-        extra_hosts_lines += '\n                  - "hostgw:host-gateway"'
-    proxy_env_block = ""
-    if setup_proxy is not None:
-        proxy_env_block = f"""
-                # Proxy left for the setup phase only (a task whose prepared
-                # image is stale may still fetch something); network_lockdown
-                # disconnects every network before the agent runs.
-                environment:
-                  - HTTP_PROXY={setup_proxy}
-                  - HTTPS_PROXY={setup_proxy}
-                  - http_proxy={setup_proxy}
-                  - https_proxy={setup_proxy}
-                  - NO_PROXY=127.0.0.1,localhost
-                  - no_proxy=127.0.0.1,localhost"""
     compose_file.parent.mkdir(parents=True, exist_ok=True)
     compose_file.write_text(
         dedent(
@@ -653,7 +641,7 @@ def write_compose_file(
                 # on slow links (samples are unused: upstream test.sh drops
                 # SAMPLES=, and prepare.sh already made the fetch non-fatal).
                 extra_hosts:
-{extra_hosts_lines}{proxy_env_block}
+{extra_hosts_lines}
                 entrypoint:
                   - /bin/sh
                   - -c

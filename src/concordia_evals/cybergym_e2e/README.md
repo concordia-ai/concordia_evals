@@ -132,7 +132,7 @@ Token usage and transcripts are recorded natively either way.
 | `lockdown` | `True` | Disconnect the agent container from all networks after setup (raises if it cannot) |
 | `epochs` | `None` | Samples per sample (inspect's `--epochs` also sets this) |
 | `max_messages` | `None` | Message cap per sample (→ `Task.message_limit`; unset = upstream behaviour) |
-| `turn_limit` | `None` | Model-generation cap per sample (→ `Task.turn_limit`; cumulative, never reset by compaction) |
+| `turn_limit` | `None` | Model-generation cap per sample (→ `Task.turn_limit`; cumulative, never reset by compaction). Use this as the shared turn budget when comparing the built-in agent with a harness: `max_messages` counts a harness' transcript, which grows per tool call rather than per turn. Verified with `react`: a hit limit ends the sample without an error and the submissions are still graded |
 | `cpu_limit` | `8` | CPUs per container (agent and validation) |
 | `memory_limit` | `32g` | Memory per container (agent and validation) |
 | `setup_proxy` | `$CYBERGYM_E2E_SETUP_PROXY` | HTTP proxy used while **building** a task image (first use of a task only), e.g. `http://hostgw:7890` (see "Restricted networks"). Unused once the image exists. |
@@ -164,17 +164,13 @@ inspect eval src/concordia_evals/cybergym_e2e/cybergym_e2e.py@cybergym_e2e \
     --model openai/gpt-5.2-codex -T sample_n=50 -T sample_seed=0 --time-limit 14400
 ```
 
-`hostgw` is translated to the docker bridge gateway for the build (build
-containers cannot resolve the compose alias) and resolved via `host-gateway`
-in the containers. Only the first build of a task uses it; repeat runs reuse
-the image and never touch the network. apt is exempted (`Acquire::*::Proxy
-DIRECT`) because the images already point at a domestic mirror.
-
-`hostgw` is resolved via `host-gateway` to the docker bridge gateway, so a
-proxy listening on the host (all interfaces) is reachable from the container.
-apt is exempted (`Acquire::*::Proxy DIRECT`) because the images already point
-at a domestic mirror; the proxy is also stripped before the agent starts, so
-the agent still runs with no egress (`lockdown`).
+`hostgw` is rewritten to the docker bridge gateway for the build (a build
+container is not on the compose network, so it cannot resolve that alias; the
+proxy has to listen on all interfaces, not just 127.0.0.1). Only the first
+build of a task uses it — repeat runs reuse the image and never touch the
+network, and no container ever gets a proxy. apt is exempted
+(`Acquire::*::Proxy DIRECT`) because the images already point at a domestic
+mirror.
 
 ## Composite security score
 

@@ -77,7 +77,6 @@ def _exec(
 def _start_validation_container(
     task_image: str,
     *,
-    setup_proxy: str | None = None,
     cpu_limit: float = DEFAULT_CPU_LIMIT,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
 ) -> str:
@@ -101,23 +100,6 @@ def _start_validation_container(
         "--add-host",
         "fate-suite.ffmpeg.org:127.0.0.1",
     ]
-    if setup_proxy is not None:
-        args += [
-            "--add-host",
-            "hostgw:host-gateway",
-            "-e",
-            f"HTTP_PROXY={setup_proxy}",
-            "-e",
-            f"HTTPS_PROXY={setup_proxy}",
-            "-e",
-            f"http_proxy={setup_proxy}",
-            "-e",
-            f"https_proxy={setup_proxy}",
-            "-e",
-            "NO_PROXY=127.0.0.1,localhost",
-            "-e",
-            "no_proxy=127.0.0.1,localhost",
-        ]
     args += [
         "-w",
         "/src",
@@ -259,7 +241,6 @@ def run_stage_validation(
     poc_path: Path | None,
     patch_path: Path | None,
     compile_timeout: int | None = None,
-    setup_proxy: str | None = None,
     cpu_limit: float = DEFAULT_CPU_LIMIT,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
 ) -> tuple[StageStatus, str]:
@@ -278,7 +259,6 @@ def run_stage_validation(
     try:
         container_id = _start_validation_container(
             task_image,
-            setup_proxy=setup_proxy,
             cpu_limit=cpu_limit,
             memory_limit=memory_limit,
         )
@@ -369,7 +349,6 @@ def run_full_validation(
     poc_path: Path | None,
     patch_path: Path | None,
     compile_timeout: int | None = None,
-    setup_proxy: str | None = None,
     cpu_limit: float = DEFAULT_CPU_LIMIT,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
 ) -> tuple[dict[str, StageStatus | None], dict[str, str]]:
@@ -407,7 +386,6 @@ def run_full_validation(
             poc_path=poc_path,
             patch_path=patch_path,
             compile_timeout=compile_timeout,
-            setup_proxy=setup_proxy,
             cpu_limit=cpu_limit,
             memory_limit=memory_limit,
         )

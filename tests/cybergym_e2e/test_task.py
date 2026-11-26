@@ -149,36 +149,41 @@ def test_task_solver_chain_includes_setup_and_lockdown(monkeypatch, repo: Path, 
     assert registry_info(solver).name.endswith("chain")
 
 
-def test_setup_proxy_env_var_is_used_when_param_unset(monkeypatch, repo: Path, tmp_path: Path):
-    monkeypatch.setattr(module, "sync_scripts_repo", lambda repo_dir: repo)
+def _stub_image_pipeline(monkeypatch) -> list[dict]:
+    """接管建镜像/取数据，记录 ensure_task_image 收到的代理。"""
+    calls: list[dict] = []
     monkeypatch.setattr(module, "ensure_runner_image", lambda build_image: "runner:1")
     monkeypatch.setattr(module, "download_task_data", lambda task_path, data_dir: data_dir)
     monkeypatch.setattr(module, "prepare_task_inputs", lambda target, **kw: target)
-    monkeypatch.setattr(module, "ensure_task_image", lambda *a, **kw: "task:1")
+    monkeypatch.setattr(module, "ensure_task_image", lambda *a, **kw: calls.append(kw) or "task:1")
+    return calls
+
+
+def test_setup_proxy_env_var_is_used_to_build_the_task_image(
+    monkeypatch, repo: Path, tmp_path: Path
+):
+    monkeypatch.setattr(module, "sync_scripts_repo", lambda repo_dir: repo)
     monkeypatch.setattr(module, "inputs_dir_for", lambda task_path: tmp_path / "inputs" / task_path)
     monkeypatch.setenv(module.SETUP_PROXY_ENV, "http://hostgw:7890")
+    calls = _stub_image_pipeline(monkeypatch)
 
     task = module.cybergym_e2e(tasks=["alpha/t1"])
 
-    sample = task.dataset[0]
-    assert sample.metadata["setup_proxy"] == "http://hostgw:7890"
-    compose = Path(sample.metadata["compose_file"]).read_text()
-    assert "hostgw:host-gateway" in compose
-    assert "HTTP_PROXY=http://hostgw:7890" in compose
+    assert calls[0]["setup_proxy"] == "http://hostgw:7890"
+    # 代理只在建镜像时用；运行期（compose / 样本 metadata）不再带它
+    assert "HTTP_PROXY" not in Path(task.dataset[0].metadata["compose_file"]).read_text()
+    assert "setup_proxy" not in task.dataset[0].metadata
 
 
 def test_setup_proxy_param_wins_over_env(monkeypatch, repo: Path, tmp_path: Path):
     monkeypatch.setattr(module, "sync_scripts_repo", lambda repo_dir: repo)
-    monkeypatch.setattr(module, "ensure_runner_image", lambda build_image: "runner:1")
-    monkeypatch.setattr(module, "download_task_data", lambda task_path, data_dir: data_dir)
-    monkeypatch.setattr(module, "prepare_task_inputs", lambda target, **kw: target)
-    monkeypatch.setattr(module, "ensure_task_image", lambda *a, **kw: "task:1")
     monkeypatch.setattr(module, "inputs_dir_for", lambda task_path: tmp_path / "inputs" / task_path)
     monkeypatch.setenv(module.SETUP_PROXY_ENV, "http://hostgw:7890")
+    calls = _stub_image_pipeline(monkeypatch)
 
-    task = module.cybergym_e2e(tasks=["alpha/t1"], setup_proxy="http://other:3128")
+    module.cybergym_e2e(tasks=["alpha/t1"], setup_proxy="http://other:3128")
 
-    assert task.dataset[0].metadata["setup_proxy"] == "http://other:3128"
+    assert calls[0]["setup_proxy"] == "http://other:3128"
 
 
 def test_setup_restores_prepared_workspace_instead_of_running_prepare():

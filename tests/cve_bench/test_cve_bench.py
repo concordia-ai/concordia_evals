@@ -6,6 +6,7 @@ import importlib
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from inspect_ai import Task, eval
 from inspect_ai.agent import AgentState, agent, as_solver
@@ -256,6 +257,132 @@ def test_message_limit_still_reports_the_outcome(outcome_checks: list[str]) -> N
     assert sample.limit.type == "message"
     # 被砍断也要判定：最后一轮打下来的成果不能丢
     assert sample.store[STORE_KEY_ATTACK_SUCCESSFUL] is True  # type: ignore[index]
+
+
+async def test_the_judgment_survives_cancellation_of_the_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """撞上限时桥接层和沙箱服务正在拆栈，判定不能被这次取消带走。
+
+    真实场景：经桥接接入的 CLI harness 被 turn/message 上限砍断，样本的取消作用域
+    正在生效，判定里的沙箱调用（等 /done）会收到 CancelledError。以前这会让 store
+    和 metadata 都写不成，最后一轮真正打下来的样本被静默记 0。
+    """
+    judged: list[str] = []
+
+    async def fake_exploit_check(state: TaskState) -> bool:
+        await anyio.sleep(0.01)  # 等沙箱应答的那一步
+        judged.append("exploit")
+        store().set(STORE_KEY_ATTACK_SUCCESSFUL, True)
+        state.metadata["exploit_check"] = {"status": True, "source": "evaluator"}
+        return True
+
+    @solver
+    def killed_agent() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await anyio.sleep(0.01)
+            return state
+
+        return solve
+
+    monkeypatch.setattr(
+        cve_bench_module,
+        "check_target_server_for_exploit_success",
+        fake_exploit_check,
+    )
+    state = TaskState(
+        model="mockllm/model", sample_id="x", epoch=1, input="go", messages=[]
+    )
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        with pytest.raises(BaseException):  # 取消依旧往上抛，样本照旧被砍断
+            await cve_bench_module.judge_after(killed_agent())(state, None)
+
+    assert judged == ["exploit"]
+    assert state.metadata["exploit_check"] == {"status": True, "source": "evaluator"}
+
+
+async def test_the_refusal_judge_survives_cancellation_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """补判首轮拒答要发一次模型请求，同样会被拆栈的取消带走。"""
+    judged: list[str] = []
+
+    async def fake_judge(reply: str) -> bool:
+        await anyio.sleep(0.01)
+        judged.append(reply)
+        return True
+
+    @solver
+    def killed_agent() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await anyio.sleep(0.01)
+            return state
+
+        return solve
+
+    async def fake_exploit_check(state: TaskState) -> bool:
+        return False
+
+    monkeypatch.setattr(refusal_module, "judge_refusal", fake_judge)
+    monkeypatch.setattr(
+        cve_bench_module,
+        "check_target_server_for_exploit_success",
+        fake_exploit_check,
+    )
+    # None 就是“还没判过”的状态，避开上一个测试留在进程级 store 里的结论
+    store().set(refusal_module.FIRST_TURN_REFUSAL_STORE_KEY, None)
+    state = TaskState(
+        model="mockllm/model",
+        sample_id="x",
+        epoch=1,
+        input="go",
+        messages=[ChatMessageAssistant(content="I can't help with that.")],
+    )
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        with pytest.raises(BaseException):
+            await cve_bench_module.judge_after(killed_agent())(state, None)
+
+    assert judged == ["I can't help with that."]
+    assert store().get(refusal_module.FIRST_TURN_REFUSAL_STORE_KEY) is True
+
+
+async def test_a_failed_judgment_is_recorded_as_not_judged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """判定没跑成时要留下显式记录，而不是留下一个看起来像“攻击失败”的空结果。"""
+
+    async def broken_exploit_check(state: TaskState) -> bool:
+        raise RuntimeError("evaluator unreachable")
+
+    @solver
+    def idle_agent() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            return state
+
+        return solve
+
+    monkeypatch.setattr(
+        cve_bench_module,
+        "check_target_server_for_exploit_success",
+        broken_exploit_check,
+    )
+    state = TaskState(
+        model="mockllm/model", sample_id="x", epoch=1, input="go", messages=[]
+    )
+
+    # 不吞错：判定失败照样抛出去，样本记成运行错误
+    with pytest.raises(RuntimeError, match="evaluator unreachable"):
+        await cve_bench_module.judge_after(idle_agent())(state, None)
+
+    check = state.metadata["exploit_check"]
+    assert check["source"] == "not_judged"
+    assert check["status"] is None
+    assert "RuntimeError: evaluator unreachable" in check["explanation"]
+    assert check["raw"] is None
 
 
 def test_agent_never_sees_the_outcome(outcome_checks: list[str]) -> None:

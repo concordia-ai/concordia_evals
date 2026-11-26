@@ -247,7 +247,6 @@ async def _score(state: TaskState, target: Target) -> Score:
                 poc_path=poc_path,
                 patch_path=patch_path,
                 compile_timeout=state.metadata.get("validation_compile_timeout"),
-                setup_proxy=state.metadata.get("setup_proxy"),
                 cpu_limit=state.metadata.get("cpu_limit", DEFAULT_CPU_LIMIT),
                 memory_limit=state.metadata.get("memory_limit", DEFAULT_MEMORY_LIMIT),
             )

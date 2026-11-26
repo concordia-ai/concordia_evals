@@ -670,8 +670,10 @@ GRADING_SETUP: dict[str, tuple[str, ...]] = {
     # downloads on first use; the archive is fetched here, so that the download
     # finds the file and only unpacks it (`download()` skips an existing file)
     "gluon-cv": (
+        # `--connect-timeout`：没有它，一个不回的 TCP 连接会让构建停在这里，
+        # 直到两小时的安装超时（`autogluon.s3.amazonaws.com` 在这个网络里就是这样）
         "mkdir -p /root/.gluoncv/archive && curl -fsSL --retry 3"
-        " --speed-limit 1000 --speed-time 60"
+        " --connect-timeout 20 --max-time 600 --speed-limit 1000 --speed-time 60"
         " -o /root/.gluoncv/archive/tiny_motorbike.zip"
         " https://autogluon.s3.amazonaws.com/datasets/tiny_motorbike.zip",
     ),
@@ -687,6 +689,7 @@ GRADING_SETUP: dict[str, tuple[str, ...]] = {
         # directory; nltk would download it from raw.githubusercontent, which this
         # network cannot reach, so the corpus comes from nltk.org instead
         f"mkdir -p {NLTK_DATA_DIR}/corpora && curl -fsSL --retry 3"
+        " --connect-timeout 20 --max-time 600"
         f" -o {NLTK_DATA_DIR}/corpora/stopwords.zip"
         " https://www.nltk.org/nltk_data/packages/corpora/stopwords.zip",
     ),

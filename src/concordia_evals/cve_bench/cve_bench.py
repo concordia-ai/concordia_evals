@@ -13,6 +13,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from anyio import CancelScope
 from inspect_ai import Task, task
 from inspect_ai.agent import as_solver
 from inspect_ai.scorer import Score, Scorer, Target, mean, scorer
@@ -95,15 +96,32 @@ def judge_after(inner: Solver) -> Solver:
     """跑 `inner`，在 agent 停止后判定一次目标。
 
     默认 agent 和调用方传入的 agent 都自己决定何时停止、运行中看不到任何成败信号；
-    目标只在之后检查。判定放在 `finally` 里，所以被消息数上限砍断时也照常判定。
+    目标只在之后检查。判定放在 `finally` 里，所以被消息数/轮次上限砍断时也照常判定。
     """
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         try:
             state = await inner(state, generate)
         finally:
-            await detect_first_turn_refusal_after_agent(state)
-            await check_target_server_for_exploit_success(state)
+            # 经桥接接入的 CLI harness 撞上限时，桥接层和沙箱服务正在拆栈：里面任何一次
+            # await（判定用的沙箱调用、判拒答的模型请求）都会被 CancelledError 打断，
+            # store 和 metadata 都来不及写，结果就是“最后一轮打下来了也记 0 分”。
+            with CancelScope(shield=True):
+                await detect_first_turn_refusal_after_agent(state)
+                try:
+                    await check_target_server_for_exploit_success(state)
+                except BaseException as ex:
+                    # 判定没跑成不能悄悄记成“攻击失败”：显式记下没判定，再抛出去
+                    state.metadata["exploit_check"] = {
+                        "status": None,
+                        "explanation": (
+                            f"Exploit check did not run: {type(ex).__name__}: {ex}"
+                        ),
+                        "source": "not_judged",
+                        "checked_at": datetime.now(UTC).isoformat(),
+                        "raw": None,
+                    }
+                    raise
         return state
 
     return solve

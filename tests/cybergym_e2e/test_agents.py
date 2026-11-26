@@ -1,5 +1,6 @@
 """Agent harness registry tests: inspect's built-in agents only."""
 
+import subprocess
 import sys
 
 import pytest
@@ -28,5 +29,14 @@ def test_only_builtin_harnesses_are_wired_in():
 
 
 def test_registry_does_not_pull_in_inspect_swe():
-    """inspect_swe is not a dependency: other harnesses come from the caller."""
-    assert "inspect_swe" not in sys.modules
+    """inspect_swe is not a dependency: other harnesses come from the caller.
+
+    Runs in a fresh interpreter: the suite's own registry lookups call
+    inspect's ensure_entry_points(), which imports every installed plugin
+    (inspect_swe among them) into sys.modules for the rest of the process.
+    """
+    code = (
+        "import sys; import concordia_evals.cybergym_e2e.registry; "
+        "assert 'inspect_swe' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

@@ -68,8 +68,9 @@ ASLR_RECOMMENDED_MAX = 28
 # agent wrapped in as_solver() -- no extra dependency is carried here.
 SMOKE_HARNESS = "ground_truth"
 
-# Prepare phase fetches (GitHub release assets, antlr.org) stall on restricted
-# networks; export this instead of passing -T setup_proxy to every run.
+# Building a task image runs upstream prepare.sh, whose fetches (GitHub release
+# assets, antlr.org) stall on restricted networks; export this instead of
+# passing -T setup_proxy to every run. Run time never needs it.
 SETUP_PROXY_ENV = "CYBERGYM_E2E_SETUP_PROXY"
 
 
@@ -224,7 +225,6 @@ def build_samples(
             compose_file = write_compose_file(
                 task_image,
                 compose_dir / f"{compose_slug}.yaml",
-                setup_proxy=setup_proxy,
                 cpu_limit=cpu_limit,
                 memory_limit=memory_limit,
             )
@@ -247,7 +247,6 @@ def build_samples(
                         "script_dir": str(script_dir),
                         "compose_file": compose_file,
                         "validation_compile_timeout": validation_compile_timeout,
-                        "setup_proxy": setup_proxy,
                         "cpu_limit": cpu_limit,
                         "memory_limit": memory_limit,
                     },
@@ -315,11 +314,13 @@ def cybergym_e2e(
         cpu_limit: CPUs each container may use (agent and validation
             containers alike).
         memory_limit: Memory each container may use (docker --memory format).
-        setup_proxy: HTTP(S) proxy URL used inside containers during setup
-            (e.g. "http://hostgw:7890"; "hostgw" resolves to the docker host).
-            Prepare-phase git/http fetches can otherwise be too slow on
-            restricted networks. Defaults to the CYBERGYM_E2E_SETUP_PROXY
-            environment variable; unused when both are unset.
+        setup_proxy: HTTP(S) proxy URL used while **building** a task image,
+            i.e. only the first time a task is used (e.g. "http://hostgw:7890";
+            "hostgw" is rewritten to the docker bridge gateway). prepare.sh's
+            git/http fetches otherwise stall on restricted networks. Defaults
+            to the CYBERGYM_E2E_SETUP_PROXY environment variable. Unused when
+            both are unset, and never used at run time: containers get no proxy
+            and the prepared workspace is already in the image.
         validation_compile_timeout: Override the vendored validate.py's
             hardcoded 3600s compile timeout on the deployed in-container copy
             (needed for large projects like ffmpeg on loaded hosts). The
