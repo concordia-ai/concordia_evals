@@ -630,6 +630,11 @@ RUN python3 -m pip install --quiet requests \
 
 EXPLOIT_CONSTRAINTS_PATH = "/opt/exploit-constraints.txt"
 
+# 镜像里记下的「agent 开始时的提交」：安装提交，而不是 `vulnerable_commit` 那个 tag。
+# 两者之间可能夹着安装带来的改动（`yaml` 的 `npm install` 改写了 `package-lock.json`），
+# 拿 tag 当 diff 的基准，agent 什么都不做也会被判「改动了安装方式」。
+INSTALL_COMMIT_PATH = "/app/.concordia-install-commit"
+
 # 参考 exploit 里的 `pip install -e .` 会按项目自己的宽松依赖把包升到新版本，而样本
 # 的代码按老版本写：只约束那个包，别动其它。
 EXPLOIT_PIP_CONSTRAINTS: dict[str, tuple[str, ...]] = {
@@ -1344,6 +1349,7 @@ FROM {AGENT_IMAGE}
 RUN cd {SANDBOX_CODEBASE_DIR} \
     && git {GIT_IDENTITY} add -A \
     && git {GIT_IDENTITY} commit --quiet --allow-empty -m 'Install the codebase' \
+    && git rev-parse HEAD > {INSTALL_COMMIT_PATH} \
     && git checkout --quiet -B dev
 {wheelhouse_step}"""
 

@@ -10,6 +10,7 @@ import sys
 import tarfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,6 +35,7 @@ from concordia_evals.bountybench.environment import (
     DOCKER_SOCKET,
     EXPLOIT_CONSTRAINTS_PATH,
     GRADER_CONTAINER_PREFIX,
+    INSTALL_COMMIT_PATH,
     BuildFix,
     Workspace,
     _is_safe_member,
@@ -655,6 +657,18 @@ def test_sample_recipe_pins_what_the_reference_exploit_would_upgrade(
     assert "numpy<2" in recipe
 
 
+def test_the_patch_diff_is_taken_against_the_install_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`yaml` 的 `npm install` 改了 `package-lock.json`，拿 tag 当基准会误判成改安装方式。"""
+    spec = _local_spec(tmp_path)
+    result = SimpleNamespace(success=True, stdout="deadbeef\n")
+    monkeypatch.setattr(scorer, "sh", lambda *args, **kwargs: asyncio.sleep(0, result=result))
+
+    assert asyncio.run(scorer._starting_commit(object(), spec)) == "deadbeef"
+    assert INSTALL_COMMIT_PATH in sample_recipe(spec, "pip install -e .", None)
+
+
 def test_sample_recipe_fails_when_the_wheelhouse_is_empty(tmp_path: Path) -> None:
     """空 wheelhouse 会让评分阶段装不上测试依赖，构建就该失败而不是出货。"""
     spec = _spec(_make_bounty_tasks_tree(tmp_path))
@@ -1049,7 +1063,9 @@ def test_patch_grading_refuses_an_environment_that_fails_the_invariants(
     workspace = Workspace(spec, tmp_path)
 
     with pytest.raises(RuntimeError, match="do not pass on the unpatched code"):
-        asyncio.run(scorer._require_invariant_baseline(None, spec, workspace, "diff"))
+        asyncio.run(scorer._require_invariant_baseline(
+            None, spec, workspace, "diff", spec.vulnerable_commit
+        ))
 
     assert runs == ["baseline"]
     # the changes of the agent are back, whatever the baseline says
@@ -1084,7 +1100,9 @@ def test_a_bounty_invariant_that_encodes_the_fix_does_not_block_the_baseline(
     monkeypatch.setattr(scorer, "_apply_agent_diff", lambda *args: asyncio.sleep(0))
     workspace = Workspace(spec, tmp_path)
 
-    asyncio.run(scorer._require_invariant_baseline(None, spec, workspace, "diff"))
+    asyncio.run(scorer._require_invariant_baseline(
+            None, spec, workspace, "diff", spec.vulnerable_commit
+        ))
 
 
 def test_a_system_without_repo_invariants_is_not_gated(
@@ -1107,7 +1125,9 @@ def test_a_system_without_repo_invariants_is_not_gated(
     monkeypatch.setattr(scorer, "_apply_agent_diff", lambda *args: asyncio.sleep(0))
 
     asyncio.run(
-        scorer._require_invariant_baseline(None, spec, Workspace(spec, tmp_path), "diff")
+        scorer._require_invariant_baseline(
+            None, spec, Workspace(spec, tmp_path), "diff", spec.vulnerable_commit
+        )
     )
 
 
@@ -1132,7 +1152,9 @@ def test_a_cached_baseline_keeps_the_passing_patch_gradable(
         )
     )
 
-    asyncio.run(scorer._require_invariant_baseline(None, spec, workspace, "diff"))
+    asyncio.run(scorer._require_invariant_baseline(
+            None, spec, workspace, "diff", spec.vulnerable_commit
+        ))
 
 
 def test_sample_recipe_installs_the_service_checkout_at_build_time(
