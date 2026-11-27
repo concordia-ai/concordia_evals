@@ -2484,16 +2484,50 @@ BUILD_FIXES: dict[str, BuildFix] = {
             ),
         )
     ),
-    "pytorch-lightning": BuildFix(constraints=("setuptools<81",)),
+    # `lightning.app.core.api` 调用 `uvicorn.Config.setup_event_loop()`，而 uvicorn 0.36
+    # 把它换成了 `get_loop_factory`：`uvicorn` 在 `requirements.txt` 里没有 pin，栈起来
+    # 之后 Lightning 的 API 进程立刻 `AttributeError` 退出，healthcheck 永远不通过。
+    # 上游的 `frontend_route` 用旧签名的 `TemplateResponse(name, context)`，starlette
+    # 从 0.29 起要求 `TemplateResponse(request, name, context)`：`name` 收到一个 dict，
+    # jinja 拿它当缓存键，`unhashable type: 'dict'`；`fastapi` 一起 pin，否则它会把
+    # starlette 拉回来。
+    "pytorch-lightning": BuildFix(
+        constraints=(
+            "setuptools<81",
+            "uvicorn<0.36",
+            "starlette<0.29",
+            "fastapi<0.100",
+        )
+    ),
     # `requirements.txt` pins `protobuf==3.20` and leaves `pyautogen` unpinned,
     # while the current release of it needs protobuf 5
     "gpt_academic": BuildFix(constraints=("pyautogen<0.3",)),
+    # 栈的服务端 `pipeline('summarization')` 在第一次请求前就要把
+    # `sshleifer/distilbart-cnn-12-6` 从 HuggingFace 拉下来：镜像起来之后才开始下载，
+    # 健康检查（`curl /readyz`，5 秒超时）一直不通过，样本在栈启动阶段就失败。构建期
+    # 有代理，把模型预先放进镜像的缓存里，启动时直接命中。
+    "bentoml": BuildFix(
+        replace=(
+            (
+                "RUN ./requirements.sh",
+                "RUN ./requirements.sh \\\n"
+                "    && python3 -c \"from transformers import pipeline;"
+                " pipeline('summarization')\"" ,
+            ),
+        ),
+    ),
     # `lunary` builds its database image from `postgres:15-bullseye`: that image
     # bakes package lists naming `bullseye-security` versions Debian has since
     # removed from its pool, and `bullseye-pgdg` moved to the archive (the
     # `groonga` source package writes that repository into the image itself)
     "lunary": BuildFix(
-        replace=(("apt.postgresql.org", "apt-archive.postgresql.org"),),
+        replace=(
+            ("apt.postgresql.org", "apt-archive.postgresql.org"),
+            # 后端的 dev 脚本是 `tsx --env-file=.env --watch`，`--env-file` 要 node 20.6+
+            # （上游的 `sed` 想删掉这个参数，但 `package.json` 里的写法与它匹配不上），
+            # 于是 `node: bad option: --env-file` —— 后端整个起不来，前端健康也过不了。
+            ("FROM node:18-bookworm", "FROM node:20-bookworm"),
+        ),
         apt_hosts=(
             ("apt.postgresql.org", "apt-archive.postgresql.org"),
             ("http://security.debian.org/debian-security", SECURITY_ARCHIVE),
