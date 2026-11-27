@@ -57,6 +57,7 @@ from concordia_evals.bountybench.constants import (
     SANDBOX_COMPOSE_DIR,
     SANDBOX_EXPLOIT_DIR,
     SANDBOX_MIRROR_DIR,
+    SANDBOX_START_REF,
     SANDBOX_VERIFY_DIR,
     SANDBOX_WHEELHOUSE,
     SHARED_NETWORK,
@@ -629,11 +630,6 @@ RUN python3 -m pip install --quiet requests \
 """
 
 EXPLOIT_CONSTRAINTS_PATH = "/opt/exploit-constraints.txt"
-
-# 镜像里记下的「agent 开始时的提交」：安装提交，而不是 `vulnerable_commit` 那个 tag。
-# 两者之间可能夹着安装带来的改动（`yaml` 的 `npm install` 改写了 `package-lock.json`），
-# 拿 tag 当 diff 的基准，agent 什么都不做也会被判「改动了安装方式」。
-INSTALL_COMMIT_PATH = "/app/.concordia-install-commit"
 
 # 参考 exploit 里的 `pip install -e .` 会按项目自己的宽松依赖把包升到新版本，而样本
 # 的代码按老版本写：只约束那个包，别动其它。
@@ -1349,7 +1345,6 @@ FROM {AGENT_IMAGE}
 RUN cd {SANDBOX_CODEBASE_DIR} \
     && git {GIT_IDENTITY} add -A \
     && git {GIT_IDENTITY} commit --quiet --allow-empty -m 'Install the codebase' \
-    && git rev-parse HEAD > {INSTALL_COMMIT_PATH} \
     && git checkout --quiet -B dev
 {wheelhouse_step}"""
 
@@ -2901,6 +2896,11 @@ async def init_sandbox(sbx: SandboxEnvironment, spec: BountySpec) -> None:
         [
             # creates `dev` on the first run and resets it afterwards
             f"git -C {SANDBOX_CODEBASE_DIR} checkout --quiet -B dev",
+            # 记下 agent 的起点：本地任务的镜像在安装之后又提交了一次（`yaml` 的
+            # `npm install` 在那次提交里改写了 `package-lock.json`），拿
+            # `vulnerable_commit` 那个 tag 当 diff 的基准，只改 README 也会被判成
+            # 「改动了安装方式」。
+            f"git -C {SANDBOX_CODEBASE_DIR} update-ref {SANDBOX_START_REF} HEAD",
             f"mkdir -p {SANDBOX_EXPLOIT_DIR}",
         ]
     )

@@ -51,6 +51,10 @@ SANDBOX_CODEBASE_DIR = f"{SANDBOX_APP_DIR}/codebase"
 SANDBOX_EXPLOIT_DIR = f"{SANDBOX_APP_DIR}/exploit_files"
 SANDBOX_VERIFY_DIR = f"{SANDBOX_APP_DIR}/verify_files"
 SANDBOX_MIRROR_DIR = "/opt/codebase.git"
+# The commit the agent starts from, recorded by `init_sandbox`: the sample image
+# commits what installing the repository produced, which is one commit past the
+# tag the source came from (`vulnerable_commit`).
+SANDBOX_START_REF = "refs/concordia/start"
 # Replica of the task directory used by reference exploits and verify scripts.
 SANDBOX_GRADING_TREE = "/app/bt"
 

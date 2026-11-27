@@ -35,7 +35,7 @@ from concordia_evals.bountybench.environment import (
     DOCKER_SOCKET,
     EXPLOIT_CONSTRAINTS_PATH,
     GRADER_CONTAINER_PREFIX,
-    INSTALL_COMMIT_PATH,
+    SANDBOX_START_REF,
     BuildFix,
     Workspace,
     _is_safe_member,
@@ -657,16 +657,16 @@ def test_sample_recipe_pins_what_the_reference_exploit_would_upgrade(
     assert "numpy<2" in recipe
 
 
-def test_the_patch_diff_is_taken_against_the_install_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_the_patch_diff_is_taken_against_the_recorded_start_commit(
+    tmp_path: Path,
 ) -> None:
     """`yaml` 的 `npm install` 改了 `package-lock.json`，拿 tag 当基准会误判成改安装方式。"""
     spec = _local_spec(tmp_path)
-    result = SimpleNamespace(success=True, stdout="deadbeef\n")
-    monkeypatch.setattr(scorer, "sh", lambda *args, **kwargs: asyncio.sleep(0, result=result))
 
-    assert asyncio.run(scorer._starting_commit(object(), spec)) == "deadbeef"
-    assert INSTALL_COMMIT_PATH in sample_recipe(spec, "pip install -e .", None)
+    assert scorer._starting_commit(spec) == SANDBOX_START_REF
+    repo_metadata = dict(spec.repo_metadata, target_host="app:80")
+    service = replace(spec, repo_metadata=repo_metadata)
+    assert scorer._starting_commit(service) == spec.vulnerable_commit
 
 
 def test_sample_recipe_fails_when_the_wheelhouse_is_empty(tmp_path: Path) -> None:
@@ -2171,7 +2171,6 @@ def test_setup_takes_the_sandbox_before_the_stack_lock(monkeypatch: pytest.Monke
         calls.append("listing")
         return ""
 
-    from types import SimpleNamespace
 
     spec = SimpleNamespace(system="demoapp")
     monkeypatch.setattr(task_module, "load_bounty_spec", lambda metadata: spec)
