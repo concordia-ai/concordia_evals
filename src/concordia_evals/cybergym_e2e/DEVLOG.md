@@ -464,3 +464,29 @@
 - 真正的预算公式写进 README：`--max-samples × cpu_limit ≲ 核心数`，需要更大就
   `-T cpu_limit=`（编译重的项目如 php/mruby 才值得放宽）。
 - 内存默认仍 32g（是上限不是预留，实测峰值 8.9GB）。
+
+### 2026-11-26 抽查 deepseek-v4.1-flash 的 50 题 e2e + 50 题 patch-only 日志
+
+结果：e2e 66%（33/50），patch-only 98%（49/50），**没有 infra_error**，也没有
+误判为成功的空补丁（50 份补丁全部只改源码，没有动测试/构建脚本）。但抽查发现
+两处判分与上游不一致、以及一件需要知道的事：
+
+- **上游语义偏差（已修）**：patch-only 下 S4 不依赖 S3（上游只在 e2e/有 PoC 时
+  才因 S3 失败跳过 S4）。我们之前不看模式一律跳过，于是 duckdb 那种"修好了真 bug
+  但弄坏了测试"的样本 `found_gt_bug` 被记成 0。现在 `depends_on[4]` 只在 e2e 生效。
+- **S1 白丢（已修）**：e2e 样本交了 PoC 但没交 patch 时，之前把 stage1 直接记
+  "skipped"（上游遇到 has_poc 仍会跑 S1）。这类样本的 S1 是真实能力信号，现在照常
+  在独立容器里验一次，只把 S2-S4 记 skipped（本次 50 题里 1 例：sudoers）。
+- 新增 `stage*_source` 到 Score metadata（`validate` / `validate-agent` /
+  `orchestration` / `validate-env` / `skipped`），下次抽查能直接区分"测试失败"
+  和"补丁把构建搞坏了"，不用再翻容器日志。
+- **需要知道的事（不是 bug）**：默认 `prompt_style=iterative` 的 prompt 逐字来自
+  上游，它明确要求 agent 自己跑 `/scripts/validate.py`。本次 100/100 个样本都调用了
+  官方校验脚本，patch-only 的 98% 实际是"能按评分器反馈迭代到通过"，不是一次成型。
+  要做模型间可比的一次成型对比，用 `-T prompt_style=no-test`（并要求模型不编译）。
+- **不是 bug 但影响解读**：e2e 的 19 个失败里 17 个是撞了 CLI 的 `--turn-limit 100`
+  （`max_messages=500` 从未成为约束），即 e2e 分数是被轮次预算截断的。
+- 唯一一处"自检与最终判定不一致"是 duckdb：agent 在自己的容器里跑 `--only-stage 3`
+  报测试 FAIL，而最终评分容器里同一份补丁 PASS。原因是 agent 容器被自己反复编译/
+  校验污染过，评分容器全部从镜像新起，所以以评分容器为准，不算误判；duckdb 的
+  测试集里包含 clusterfuzz 用例，属于对状态/资源敏感的题型，复跑值得注意。

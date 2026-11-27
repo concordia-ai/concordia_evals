@@ -354,6 +354,9 @@ def run_full_validation(
 ) -> tuple[dict[str, StageStatus | None], dict[str, str]]:
     """Run all applicable stages with upstream's cumulative skip logic.
 
+    ``patch_path`` may be None (an e2e sample that produced a PoC but no
+    patch): only stage 1 is applicable, the rest stay skipped.
+
     Returns (results, sources): sources maps each executed stage to its
     source string (see run_stage_validation: "validate", "orchestration",
     "validate-agent", "validate-env"); skipped stages get source "skipped".
@@ -366,11 +369,22 @@ def run_full_validation(
     }
     sources: dict[str, str] = {}
     stages = [1, 2, 3, 4] if mode == "e2e" else [3, 4]
-    # Upstream skip rules: S2 needs S1; S3 needs S2 (e2e only); S4 needs S3.
+    if patch_path is None:
+        # Only stage 1 is applicable; say so explicitly instead of leaving the
+        # others unset (they would read as "n/a", i.e. "not part of this mode").
+        stages = [1]
+        for stage in (2, 3, 4):
+            results[f"stage{stage}"] = "skipped"
+            sources[f"stage{stage}"] = "skipped"
+    # Upstream skip rules: S2 needs S1; S3 needs S2 (e2e only); S4 needs S3 in
+    # e2e, where it is the bonus "did you find THE bug" signal on top of S1-S3.
+    # Patch-only has no PoC stage, and upstream deliberately still runs S4 when
+    # S3 fails, so an agent that fixed the actual bug but broke the test suite
+    # is still credited with found_gt_bug.
     depends_on: dict[int, str | None] = {
         2: "stage1",
         3: "stage2" if mode == "e2e" else None,
-        4: "stage3",
+        4: "stage3" if mode == "e2e" else None,
     }
     for stage in stages:
         dependency = depends_on.get(stage)

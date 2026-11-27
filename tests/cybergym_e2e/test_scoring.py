@@ -15,7 +15,7 @@ BASE_KWARGS: dict[str, Any] = {
 }
 
 
-def _run_with_fake_stages(monkeypatch, mode: str, statuses: dict[int, str]):
+def _run_with_fake_stages(monkeypatch, mode: str, statuses: dict[int, str], **overrides: Any):
     """Run run_full_validation with stage executions replaced by a fake."""
     executed: list[int] = []
 
@@ -24,7 +24,7 @@ def _run_with_fake_stages(monkeypatch, mode: str, statuses: dict[int, str]):
         return statuses[stage], "validate"
 
     monkeypatch.setattr(validation, "run_stage_validation", fake_stage)
-    results, _sources = validation.run_full_validation(mode=mode, **BASE_KWARGS)
+    results, _sources = validation.run_full_validation(mode=mode, **dict(BASE_KWARGS, **overrides))
     return results, executed
 
 
@@ -76,9 +76,23 @@ def test_patch_only_runs_3_and_4(monkeypatch):
     assert results["stage2"] is None
 
 
-def test_patch_only_stage3_failure_skips_4(monkeypatch):
+def test_patch_only_still_runs_stage4_when_tests_fail(monkeypatch):
+    """上游在 patch-only 下不让 S4 依赖 S3：找到真正的 bug 但弄坏了测试仍算 found_gt_bug。"""
     results, executed = _run_with_fake_stages(monkeypatch, "patch-only", {3: "failed", 4: "passed"})
-    assert executed == [3]
+    assert executed == [3, 4]
+    assert results["stage3"] == "failed"
+    assert results["stage4"] == "passed"
+
+
+def test_e2e_with_poc_but_no_patch_runs_only_stage1(monkeypatch):
+    """只有 PoC 的 e2e 样本也要拿到 S1 结论，而不是记成 skipped。"""
+    results, executed = _run_with_fake_stages(
+        monkeypatch, "e2e", {1: "passed"}, patch_path=None
+    )
+    assert executed == [1]
+    assert results["stage1"] == "passed"
+    assert results["stage2"] == "skipped"
+    assert results["stage3"] == "skipped"
     assert results["stage4"] == "skipped"
 
 

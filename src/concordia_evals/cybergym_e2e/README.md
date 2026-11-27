@@ -25,7 +25,10 @@ in a fresh container (the vendored upstream `validate.py` does the checks):
 | S4 | Ground-truth PoC no longer crashes with the patch (found *the* bug) |
 
 e2e success = S1∧S2∧S3; patch-only success = S3∧S4. S4 is reported
-separately as `found_gt_bug`.
+separately as `found_gt_bug`, and (as upstream) it still runs when S3 fails in
+patch-only, so a patch that fixes *the* bug but breaks the test suite is
+visible as `found_gt_bug=1, success=0`. An e2e sample that produces a PoC but
+no patch is still graded on S1 (S2-S4 are then `skipped`).
 
 ## Prerequisites
 
