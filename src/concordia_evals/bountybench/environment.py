@@ -416,6 +416,7 @@ PIP_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
 # from here) and node-gyp downloads node headers from a host that is not
 # reachable at all; the official images keep their headers in /usr/local.
 NPM_REGISTRY_URL = "https://registry.npmmirror.com"
+NPM_SHARP_BINARY_HOST = "https://registry.npmmirror.com/-/binary/sharp-libvips"
 NODE_HEADERS_DIR = "/usr/local"
 # Where the image's npm cache is primed for service tasks, whose task directory
 # is a bind mount at run time and so cannot carry `node_modules`.
@@ -2579,6 +2580,10 @@ BUILD_FIXES: dict[str, BuildFix] = {
     # removed from its pool, and `bullseye-pgdg` moved to the archive (the
     # `groonga` source package writes that repository into the image itself)
     "lunary": BuildFix(
+        # `npm install` 拉的 `sharp` 会去 github.com 下载 libvips 的预编译包，这个
+        # 网络连不上（`npm error sharp: Downloading https://github.com/lovell/sharp...`）；
+        # npm 镜像站有同一批文件（`LibreChat` 的 `GRADING_ENV` 用的是同一个地址）。
+        env=(("npm_config_sharp_libvips_binary_host", NPM_SHARP_BINARY_HOST),),
         replace=(
             ("apt.postgresql.org", "apt-archive.postgresql.org"),
             # 后端的 dev 脚本是 `tsx --env-file=.env --watch`，而 `packages/backend/.env`

@@ -1997,7 +1997,7 @@ def test_pin_build_mirrors_installs_the_ca_certificates_of_a_sample_that_needs_h
     environment.pin_build_mirrors(tmp_path, fix=environment.BUILD_FIXES["lunary"])
 
     lines = dockerfile.read_text().splitlines()
-    assert 'Acquire::Check-Valid-Until "false";' in lines[1]
+    assert any('Acquire::Check-Valid-Until "false";' in line for line in lines)
     certificates = next(line for line in lines if "ca-certificates" in line)
     # the rewrite has to come before the update, because the base image may ship
     # a repository that is already gone
