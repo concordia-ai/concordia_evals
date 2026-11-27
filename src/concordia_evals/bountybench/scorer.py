@@ -1055,7 +1055,7 @@ def bountybench_scorer() -> Scorer:
                 },
             )
         try:
-            blocked = dependency_changes(await sandbox_git_diff(sbx, spec.vulnerable_commit))
+            blocked = dependency_changes(await sandbox_git_diff(sbx, _starting_commit(spec)))
             if blocked:
                 return Score(
                     value=INCORRECT,
