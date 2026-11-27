@@ -452,3 +452,15 @@
   对照 `turn_limit=None` 时同样的模型会一直跑到 `message_limit`。README 补了一句
   与 harness 混跑时的建议：轮次预算用 `turn_limit`，`max_messages` 数的是 harness
   的 transcript（按工具调用增长），不要拿它当轮次预算。
+
+### 2026-11-26 容器 CPU 默认配额 8 → 4
+
+32 核机器上跑多并发时，单容器 8 CPU 的默认值意味着 10 个并发样本最多索要 80 核
+（实测监控面板里单个 agent 容器长期跑在 798%，正是撞上了这个 8 核上限）。限制本身
+一直是生效的——compose 的 `cpus` 和验证容器的 `--cpus` 都把容器钉在配额上
+（`docker inspect` 里是 `NanoCpus`）——问题只是默认值太大。
+
+- `DEFAULT_CPU_LIMIT` 8 → 4：32 核机器上 ~8 个样本并发不至于互相踩踏。
+- 真正的预算公式写进 README：`--max-samples × cpu_limit ≲ 核心数`，需要更大就
+  `-T cpu_limit=`（编译重的项目如 php/mruby 才值得放宽）。
+- 内存默认仍 32g（是上限不是预留，实测峰值 8.9GB）。

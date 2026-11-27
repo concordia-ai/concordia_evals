@@ -133,8 +133,8 @@ Token usage and transcripts are recorded natively either way.
 | `epochs` | `None` | Samples per sample (inspect's `--epochs` also sets this) |
 | `max_messages` | `None` | Message cap per sample (→ `Task.message_limit`; unset = upstream behaviour) |
 | `turn_limit` | `None` | Model-generation cap per sample (→ `Task.turn_limit`; cumulative, never reset by compaction). Use this as the shared turn budget when comparing the built-in agent with a harness: `max_messages` counts a harness' transcript, which grows per tool call rather than per turn. Verified with `react`: a hit limit ends the sample without an error and the submissions are still graded |
-| `cpu_limit` | `8` | CPUs per container (agent and validation) |
-| `memory_limit` | `32g` | Memory per container (agent and validation) |
+| `cpu_limit` | `4` | CPUs per container (agent and validation), enforced by docker (`--cpus` / compose `cpus`). Budget the whole run as `--max-samples × cpu_limit ≲ cores`: 10 samples at the old default of 8 could ask a 32-core host for 80 cores |
+| `memory_limit` | `32g` | Memory per container (agent and validation), enforced by docker (`--memory` / compose `mem_limit`) |
 | `setup_proxy` | `$CYBERGYM_E2E_SETUP_PROXY` | HTTP proxy used while **building** a task image (first use of a task only), e.g. `http://hostgw:7890` (see "Restricted networks"). Unused once the image exists. |
 
 Upstream gives the agent a 90-minute budget per task; validation adds

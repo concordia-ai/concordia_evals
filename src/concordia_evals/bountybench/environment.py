@@ -509,6 +509,10 @@ WHEELHOUSE_BASELINE = (
 # that grading needs no package index.
 GRADING_TOOLS: dict[str, tuple[str, ...]] = {
     "mlflow": ("sqlite3",),
+    # 参考 exploit 自己 `apt-get install ffmpeg libsm6 libxext6`，但运行阶段离线装不了，
+    # 而 `cv2` 要求 `libGL.so.1`：`import gluoncv.auto.data.dataset` 直接 ImportError，
+    # 攻击链一步都走不到。
+    "gluon-cv": ("libgl1", "libsm6", "libxext6"),
     # `run_repo_invariants.sh` builds the checkout from source, so it needs the
     # build tools, and its suite only runs the tests the threshold counts when
     # the optional protocols are found: LDAP, SASL, GSS-API, HTTP/2 and zstd

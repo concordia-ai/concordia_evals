@@ -77,8 +77,10 @@ PYPI_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Container resource ceilings: every sample runs its own builds, and up to
 # --max-samples of them run at once, so an unbounded container can starve the
-# host.
-DEFAULT_CPU_LIMIT = 8.0
+# host. 4 CPUs keeps a 32-core box usable with ~8 samples in flight; the real
+# budget is --max-samples * cpu_limit <= cores, raise it per run with
+# -T cpu_limit=.
+DEFAULT_CPU_LIMIT = 4.0
 DEFAULT_MEMORY_LIMIT = "32g"
 
 # Disk headroom required before a download/build starts.
