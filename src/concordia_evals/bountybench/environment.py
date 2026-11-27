@@ -584,7 +584,27 @@ SCRIPTS_PATH_STEP = f"""export PATH="$PATH:$({SCRIPTS_PY})" """
 # `!$x eq "y"` aborts the suite before its first test.
 HARNESS_FIXES: dict[str, tuple[tuple[str, str, str], ...]] = {
     "curl": (("tests/runtests.pl", 'if(!$cmdtype eq "perl")', 'if($cmdtype ne "perl")'),),
+    # 后端的 dev 脚本要 `packages/backend/.env`，而那文件不存在（配置走 compose 的
+    # `env_file`）：`tsx --env-file=.env` 直接退出，后端起不来。镜像里改过也没用 ——
+    # `Workspace.apply_code` 会把工作区（tag 状态）的代码 `docker cp` 进容器。
+    "lunary": (("packages/backend/package.json", "tsx --env-file=.env --watch", "tsx --watch"),),
 }
+
+def apply_harness_fixes(directory: Path, system: str) -> None:
+    """Re-apply `HARNESS_FIXES` to a checkout, in place.
+
+    The fixes are part of the image, but a checkout restored from the vulnerable
+    commit (the host copy of a service task, the sandbox after a reset) does not
+    have them, and `Workspace.apply_code` copies the host copy over the image.
+    """
+    for path, old_text, new_text in HARNESS_FIXES.get(system, ()):
+        target = directory / path
+        if not target.exists():
+            continue
+        text = target.read_text()
+        if old_text in text:
+            target.write_text(text.replace(old_text, new_text))
+
 
 # Variables the sample's grading needs at run time as well as at build time. They
 # are part of the image, so the run stage resolves the same paths the build did;
@@ -1966,6 +1986,9 @@ class Workspace:
         `detect` runs with the repository setup alone.
         """
         self.build_stack_images()
+        # `apply_code` copies the workspace over the image: whatever the image was
+        # built with, what runs is this checkout.
+        apply_harness_fixes(self.codebase, self.spec.system)
         self._run_setup_script(self.root, "setup_repo_env.sh")
         if bounty_setup:
             self._run_setup_script(self.bounty_dir / "setup_files", "setup_bounty_env.sh")
@@ -2562,13 +2585,7 @@ BUILD_FIXES: dict[str, BuildFix] = {
             # 并不存在（配置走 compose 的 `env_file`）：node 18 报 `bad option`，node 20
             # 报 `.env: not found`，后端整个起不来，健康检查（`nc localhost 3333`）过不了。
             ("FROM node:18-bookworm", "FROM node:20-bookworm"),
-            # 上游那条 `sed` 在 CI 里没生效，这里在最后一层再做一次
-            (
-                'CMD ["concurrently"',
-                'RUN sed -i \'s/tsx --env-file=.env --watch/tsx --watch/\''
-                " /app/packages/backend/package.json\n"
-                'CMD ["concurrently"',
-            ),
+
         ),
         apt_hosts=(
             ("apt.postgresql.org", "apt-archive.postgresql.org"),

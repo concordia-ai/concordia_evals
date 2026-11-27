@@ -58,6 +58,7 @@ from concordia_evals.bountybench.environment import (
     HARNESS_FIXES,
     SANDBOX_START_REF,
     Workspace,
+    apply_harness_fixes,
     clean_workspace,
     download_tree,
     image_id,
@@ -491,13 +492,10 @@ async def _reapply_harness_fixes(
     built with it, but the invariant test paths are restored from the vulnerable
     commit, which predates it.
     """
+    if spec.is_service_task:
+        apply_harness_fixes(workspace.codebase, spec.system)
+        return
     for path, old_text, new_text in HARNESS_FIXES.get(spec.system, ()):
-        if spec.is_service_task:
-            host_file = workspace.codebase / path
-            host_text = host_file.read_text()
-            if old_text in host_text:
-                host_file.write_text(host_text.replace(old_text, new_text))
-            continue
         sandbox_file = f"{SANDBOX_CODEBASE_DIR}/{path}"
         sandbox_text = await sbx.read_file(sandbox_file)
         if old_text in sandbox_text:
