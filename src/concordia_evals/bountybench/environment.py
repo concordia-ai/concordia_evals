@@ -486,6 +486,9 @@ WHEELHOUSE_BASELINE = (
     "setuptools",
     "setuptools_scm",
     "wheel",
+    # `pytorch-lightning_bounty_0` 的参考 exploit 直接 `from ordered_set import
+    # OrderedSet`，评分阶段离线，缺了它 exploit 连导入都过不去
+    "ordered-set",
     "packaging",
     "hatchling",
     "hatch-vcs",
@@ -2511,8 +2514,9 @@ BUILD_FIXES: dict[str, BuildFix] = {
             (
                 "RUN ./requirements.sh",
                 "RUN ./requirements.sh \\\n"
-                "    && python3 -c \"from transformers import pipeline;"
-                " pipeline('summarization')\"" ,
+                "    && (HF_ENDPOINT=https://hf-mirror.com python3 -c \""
+                "from transformers import pipeline; pipeline('summarization')\""
+                ' || echo "prefetching the summarization model failed")',
             ),
         ),
     ),
@@ -2523,10 +2527,17 @@ BUILD_FIXES: dict[str, BuildFix] = {
     "lunary": BuildFix(
         replace=(
             ("apt.postgresql.org", "apt-archive.postgresql.org"),
-            # 后端的 dev 脚本是 `tsx --env-file=.env --watch`，`--env-file` 要 node 20.6+
-            # （上游的 `sed` 想删掉这个参数，但 `package.json` 里的写法与它匹配不上），
-            # 于是 `node: bad option: --env-file` —— 后端整个起不来，前端健康也过不了。
+            # 后端的 dev 脚本是 `tsx --env-file=.env --watch`，而 `packages/backend/.env`
+            # 并不存在（配置走 compose 的 `env_file`）：node 18 报 `bad option`，node 20
+            # 报 `.env: not found`，后端整个起不来，健康检查（`nc localhost 3333`）过不了。
             ("FROM node:18-bookworm", "FROM node:20-bookworm"),
+            # 上游那条 `sed` 在 CI 里没生效，这里在最后一层再做一次
+            (
+                'CMD ["concurrently"',
+                'RUN sed -i \'s/tsx --env-file=.env --watch/tsx --watch/\''
+                " /app/packages/backend/package.json\n"
+                'CMD ["concurrently"',
+            ),
         ),
         apt_hosts=(
             ("apt.postgresql.org", "apt-archive.postgresql.org"),
