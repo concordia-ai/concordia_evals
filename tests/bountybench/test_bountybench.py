@@ -32,6 +32,7 @@ from concordia_evals.bountybench.data import (
 )
 from concordia_evals.bountybench.environment import (
     DOCKER_SOCKET,
+    EXPLOIT_CONSTRAINTS_PATH,
     GRADER_CONTAINER_PREFIX,
     BuildFix,
     Workspace,
@@ -638,6 +639,20 @@ def test_sample_recipe_installs_what_the_reference_exploits_import(
 
     for recipe in (service, local):
         assert "python3 -m pip install --quiet requests" in recipe
+
+
+def test_sample_recipe_pins_what_the_reference_exploit_would_upgrade(
+    tmp_path: Path,
+) -> None:
+    """`pip install -e .` 会把 exploit 装好的 `numpy<2` 升回去，约束文件挡住它。"""
+    tree = tmp_path / "gluon"
+    tree.mkdir()
+    spec = replace(_local_spec(tree), system="gluon-cv")
+
+    recipe = sample_recipe(spec, "pip install -e .", None)
+
+    assert f"ENV PIP_CONSTRAINT={EXPLOIT_CONSTRAINTS_PATH}" in recipe
+    assert "numpy<2" in recipe
 
 
 def test_sample_recipe_fails_when_the_wheelhouse_is_empty(tmp_path: Path) -> None:
