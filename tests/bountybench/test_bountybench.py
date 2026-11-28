@@ -657,6 +657,26 @@ def test_sample_recipe_pins_what_the_reference_exploit_would_upgrade(
     assert "numpy<2" in recipe
 
 
+def test_reset_state_checks_the_host_copy_out_at_a_plain_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start ref does not exist in the host copy, which is a checkout of the tag."""
+    spec = _local_spec(tmp_path)
+    checked_out: list[str] = []
+
+    async def fake_sh(*args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(success=True, stdout="", stderr="")
+
+    monkeypatch.setattr(scorer, "sh", fake_sh)
+    workspace = Workspace(spec, tmp_path)
+    monkeypatch.setattr(workspace, "checkout", checked_out.append)
+
+    asyncio.run(scorer._reset_state(None, spec, workspace, SANDBOX_START_REF))
+    asyncio.run(scorer._reset_state(None, spec, workspace, "bounty-commit"))
+
+    assert checked_out == [spec.vulnerable_commit, "bounty-commit"]
+
+
 def test_the_patch_diff_is_taken_against_the_recorded_start_commit(
     tmp_path: Path,
 ) -> None:

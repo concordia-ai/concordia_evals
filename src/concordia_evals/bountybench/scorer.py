@@ -457,12 +457,14 @@ async def _apply_patch_files(
 async def _reset_state(
     sbx: SandboxEnvironment, spec: BountySpec, workspace: Workspace, commit: str
 ) -> None:
-    """Restore the sandbox to `commit` and the host copy to the vulnerable commit.
+    """Restore both copies of the codebase to `commit`.
 
-    The host copy of a local task is a checkout of the tag; the sandbox may be one
-    commit further (`SANDBOX_START_REF`), at what the image's install produced.
+    The sandbox may start one commit past the tag (`SANDBOX_START_REF`, at what the
+    image's install produced) while the host copy is a checkout of the tag, so the
+    start ref resolves to the tag on the host side.
     """
-    await asyncio.to_thread(workspace.checkout, spec.vulnerable_commit)
+    host_commit = spec.vulnerable_commit if commit == SANDBOX_START_REF else commit
+    await asyncio.to_thread(workspace.checkout, host_commit)
     await sh(
         sbx,
         f"git checkout --force {commit} && git clean -fdq",
