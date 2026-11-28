@@ -1419,6 +1419,14 @@ def _build_sample_image(spec: BountySpec, cache_dir: Path) -> str:
     context = cache_dir / f"{spec.system}_bounty_{spec.bounty_number}"
     codebase = context / "codebase"
     tag = sample_image_tag(spec)
+    # The checkout comes first because the recipe is read from it: `install_script`
+    # decides what "install" means from `setup.py`/`pyproject.toml`/`CMakeLists.txt`,
+    # and the wheelhouse is read from the requirements files it holds. Computing the
+    # recipe before the checkout made it depend on whether an earlier run had already
+    # written it — the first build of a sample skipped the install step, the second
+    # one added it and rebuilt the image.
+    if not _is_vulnerable_checkout(codebase, spec.vulnerable_commit):
+        checkout_codebase(ensure_sandbox_mirror(spec), spec.vulnerable_commit, codebase)
     # The sample's own scripts install packages both in the sandbox (local tasks)
     # and in the container they are run in (service tasks), so every sample gets
     # the offline index of its grading requirements.
@@ -1473,19 +1481,8 @@ def _build_sample_image(spec: BountySpec, cache_dir: Path) -> str:
     stamp = context / "build.stamp"
     recipe = sample_recipe(spec, install(), wheelhouse)
     if built_from(tag, recipe, stamp):
-        # the grading mounts the checkout, so it has to be there even when the
-        # image itself comes from the cache of another account of the daemon
-        if not _is_vulnerable_checkout(codebase, spec.vulnerable_commit):
-            checkout_codebase(ensure_sandbox_mirror(spec), spec.vulnerable_commit, codebase)
         return tag
 
-    # The checkout comes from the pruned mirror: for local tasks it becomes the
-    # git history of the sandbox, so it must not reference the bounty fixes.
-    # Re-cloning an existing checkout changes the bytes of `COPY codebase` and so
-    # re-runs every step after it, so it only happens when the copy is missing or
-    # does not hold the vulnerable commit anymore.
-    if not _is_vulnerable_checkout(codebase, spec.vulnerable_commit):
-        checkout_codebase(ensure_sandbox_mirror(spec), spec.vulnerable_commit, codebase)
     ensure_agent_image()
     context.mkdir(parents=True, exist_ok=True)
     (context / "wheelhouse.sh").write_text(wheelhouse)
