@@ -34,7 +34,8 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1384,6 +1385,25 @@ def _is_vulnerable_checkout(codebase: Path, commit: str) -> bool:
     return status.returncode == 0 and not status.stdout.strip()
 
 
+@contextmanager
+def _sample_build_lock(spec: BountySpec, cache_dir: Path) -> Iterator[None]:
+    """Serialize the builds of one sample across processes.
+
+    `detect`, `exploit` and `patch` share the image tag of a bounty and the tasks
+    of a run are concurrent, so two processes otherwise write the same checkout at
+    the same time: `checkout_codebase` fails with `Directory not empty` while the
+    other process is mid-copy, and the two Dockerfiles race on the same image tag.
+    """
+    path = cache_dir / f"{spec.sample_id}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def ensure_sample_image(spec: BountySpec, cache_dir: Path = SAMPLE_IMAGES_DIR) -> str:
     """Build (once) the sandbox image of a sample, with the repository installed.
 
@@ -1391,6 +1411,11 @@ def ensure_sample_image(spec: BountySpec, cache_dir: Path = SAMPLE_IMAGES_DIR) -
     needs the internet at that point. Doing it while building the image lets the
     sandbox run without any external network access.
     """
+    with _sample_build_lock(spec, cache_dir):
+        return _build_sample_image(spec, cache_dir)
+
+
+def _build_sample_image(spec: BountySpec, cache_dir: Path) -> str:
     context = cache_dir / f"{spec.system}_bounty_{spec.bounty_number}"
     codebase = context / "codebase"
     tag = sample_image_tag(spec)

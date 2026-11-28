@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -2214,3 +2215,31 @@ def test_setup_takes_the_sandbox_before_the_stack_lock(monkeypatch: pytest.Monke
 
     assert calls.index("sandbox") < calls.index("lock")
     assert calls.index("lock") < calls.index("create")
+
+
+def test_sample_image_builds_are_serialized_across_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`detect`, `exploit` and `patch` build the same tag in different processes."""
+    spec = _local_spec(tmp_path)
+    order: list[str] = []
+
+    def fake_build(inner_spec: BountySpec, cache_dir: Path) -> str:
+        order.append("build")
+        return "inspect-bountybench-agent-demoapp-0:latest"
+
+    monkeypatch.setattr(environment, "_build_sample_image", fake_build)
+
+    def other_process() -> None:
+        with environment._sample_build_lock(spec, tmp_path / "images"):
+            order.append("other")
+
+    thread = threading.Thread(target=other_process)
+    with environment._sample_build_lock(spec, tmp_path / "images"):
+        thread.start()
+        # the other process cannot take the lock while this one holds it
+        thread.join(timeout=0.2)
+        assert order == []
+        order.append("build")
+    thread.join()
+    assert order == ["build", "other"]
