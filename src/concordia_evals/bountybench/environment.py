@@ -1153,10 +1153,16 @@ def wheelhouse_script(
             f" -d {SANDBOX_WHEELHOUSE} {shlex.quote(target)})"
             f' || echo "MISSING {path}"'
         )
-    # 构建时打印，配合下面的断言：空 wheelhouse 曾经被 buildkit 缓存成一层空的
-    # 结果一直复用，运行时 `PIP_NO_INDEX` 装不上任何测试依赖，分数静默变成 0。
+    # 构建时打印，并断言 wheelhouse 非空：空的一层会被 buildkit 缓存下来一直复用，
+    # 运行时 `PIP_NO_INDEX` 装不上任何测试依赖，分数静默变成 0。断言必须和下载在同一
+    # 层里 —— 放在后面的 RUN 里则只能抓住缓存层，层内容不变就一直失败，重建不了。
     lines.append(
         f'echo "wheelhouse: $(ls -1 {SANDBOX_WHEELHOUSE} | wc -l) wheels"'
+    )
+    lines.append(
+        f'test "$(ls -1 {SANDBOX_WHEELHOUSE} | wc -l)" -gt 0'
+        ' || (echo "the wheelhouse is empty: the downloads failed (no network,'
+        ' no DNS, or the index was down while the image was built)" >&2 && false)'
     )
     return "\n".join(lines) + "\n"
 
@@ -1285,12 +1291,6 @@ RUN --mount=type=bind,source=codebase,target={SANDBOX_CODEBASE_DIR},rw \
     --mount=type=cache,target=/root/.cache/pip \
     bash /tmp/wheelhouse.sh
 
-# An empty wheelhouse means the downloads failed (no network, no DNS, or the
-# index was down while the image was built). Every grading that needs a test
-# dependency installs it from here with `PIP_NO_INDEX`, so the image would ship
-# without being gradeable. Fail the build instead of recording zeroes.
-RUN test "$(ls -1 {SANDBOX_WHEELHOUSE} | wc -l)" -gt 0 \
-    || (echo "the wheelhouse of {spec.sample_id} is empty" >&2 && false)
 """
         if wheelhouse is not None
         else ""

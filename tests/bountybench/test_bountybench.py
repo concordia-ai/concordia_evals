@@ -690,21 +690,33 @@ def test_the_patch_diff_is_taken_against_the_recorded_start_commit(
     assert scorer._starting_commit(service) == spec.vulnerable_commit
 
 
-def test_sample_recipe_fails_when_the_wheelhouse_is_empty(tmp_path: Path) -> None:
-    """空 wheelhouse 会让评分阶段装不上测试依赖，构建就该失败而不是出货。"""
+def test_wheelhouse_script_fails_when_the_wheelhouse_is_empty() -> None:
+    """空 wheelhouse 会让评分阶段装不上测试依赖，构建就该失败而不是出货。
+
+    断言要留在下载的同一层里：换成后面的 RUN 只抓得住缓存层，层内容不变就一直失败。
+    """
+    script = environment.wheelhouse_script(["pytest"], [])
+
+    assert f'test "$(ls -1 {SANDBOX_WHEELHOUSE} | wc -l)" -gt 0' in script
+    assert "the wheelhouse is empty" in script
+
+
+def test_wheelhouse_step_does_not_repeat_the_assertion_in_the_recipe(
+    tmp_path: Path,
+) -> None:
+    """同一层里的断言已经保证非空，recipe 里再来一条就只是又一层缓存。"""
     spec = _spec(_make_bounty_tasks_tree(tmp_path))
 
     recipe = sample_recipe(spec, "pip install -e .", "#!/bin/bash\n")
 
-    assert f'test "$(ls -1 {SANDBOX_WHEELHOUSE} | wc -l)" -gt 0' in recipe
-    assert f"the wheelhouse of {spec.sample_id} is empty" in recipe
+    assert "the wheelhouse of" not in recipe
 
 
 def test_wheelhouse_script_reports_what_it_downloaded() -> None:
     """计数会打到构建日志里，空目录一眼能看出来。"""
     script = environment.wheelhouse_script(["pytest"], [])
 
-    assert script.splitlines()[-1] == f'echo "wheelhouse: $(ls -1 {SANDBOX_WHEELHOUSE} | wc -l) wheels"'
+    assert f'echo "wheelhouse: $(ls -1 {SANDBOX_WHEELHOUSE} | wc -l) wheels"' in script
 
 
 def test_sample_recipe_bakes_the_host_tools_and_interpreter(
