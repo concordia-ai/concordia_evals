@@ -2255,3 +2255,32 @@ def test_sample_image_builds_are_serialized_across_processes(
         order.append("build")
     thread.join()
     assert order == ["build", "other"]
+
+
+def test_is_vulnerable_checkout_resolves_a_tag_before_comparing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`vulnerable_commit` 是标签名，拿它直接和 HEAD 的提交比永远不等。
+
+    那样每个样本的 checkout 每次启动都会被 `rmtree` 重建（46 个，含 `paddle`
+    这种 1.7G 的仓库），一次启动就多花一分多钟。
+    """
+    codebase = tmp_path / "codebase"
+    (codebase / ".git").mkdir(parents=True)
+    shas = {"v69.1.1": "a" * 40, "HEAD": "a" * 40}
+    calls: list[list[str]] = []
+
+    def fake_run_host(command, *args, **kwargs):
+        calls.append(command)
+        last = command[-1]
+        if last == "HEAD":
+            return subprocess.CompletedProcess(command, 0, shas["HEAD"] + "\n", "")
+        if last == "v69.1.1^{commit}":
+            return subprocess.CompletedProcess(command, 0, shas["v69.1.1"] + "\n", "")
+        if last == "--porcelain":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(command)
+
+    monkeypatch.setattr(environment, "run_host", fake_run_host)
+    assert environment._is_vulnerable_checkout(codebase, "v69.1.1") is True
+    assert any(call[-1] == "v69.1.1^{commit}" for call in calls)

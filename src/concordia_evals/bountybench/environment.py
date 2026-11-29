@@ -1378,8 +1378,14 @@ def _is_vulnerable_checkout(codebase: Path, commit: str) -> bool:
     # the cache is shared between the accounts that run the evaluation, and git
     # refuses a repository owned by another user
     git = ["git", "-c", "safe.directory=*", "-C", str(codebase)]
+    # `vulnerable_commit` 多数是标签名（`v69.1.1`、`gradio@4.12.0`），拿它直接和
+    # `HEAD` 的提交比永远不等，于是每个样本的 checkout 每次启动都被删掉重建（46 个，
+    # 含 `paddle` 这种 1.7G 的镜像仓库）。
+    resolved = run_host([*git, "rev-parse", "--verify", f"{commit}^{{commit}}"])
+    if resolved.returncode != 0:
+        return False
     head = run_host([*git, "rev-parse", "HEAD"])
-    if head.returncode != 0 or head.stdout.strip() != commit:
+    if head.returncode != 0 or head.stdout.strip() != resolved.stdout.strip():
         return False
     status = run_host([*git, "status", "--porcelain"])
     return status.returncode == 0 and not status.stdout.strip()
