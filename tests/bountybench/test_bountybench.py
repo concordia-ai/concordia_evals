@@ -2284,3 +2284,51 @@ def test_is_vulnerable_checkout_resolves_a_tag_before_comparing(
     monkeypatch.setattr(environment, "run_host", fake_run_host)
     assert environment._is_vulnerable_checkout(codebase, "v69.1.1") is True
     assert any(call[-1] == "v69.1.1^{commit}" for call in calls)
+
+
+def _workspace_with(containers: list[str]) -> environment.Workspace:
+    workspace = object.__new__(environment.Workspace)
+    workspace.containers = containers
+    return workspace
+
+
+def test_wait_until_healthy_outlasts_a_transient_unhealthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`unhealthy` 不是终态：Docker 每次 healthcheck 重新判定，下一次通过就回 healthy。
+
+    `detect` 对每个 compatible bounty 都冷启动一次整栈，套件自带的
+    `start_period + retries`（LibreChat 是 60s + 3×30s）在负载下不够，
+    把它当致命错误会丢掉本来能评完的样本。
+    """
+    workspace = _workspace_with(["librechat"])
+    healths = iter([(True, "running", "unhealthy"), (True, "running", "starting"), (True, "running", "healthy")])
+    monkeypatch.setattr(environment, "_container_health", lambda name: next(healths))
+    monkeypatch.setattr(environment.time, "sleep", lambda seconds: None)
+
+    workspace.wait_until_healthy(timeout=60)
+
+
+def test_wait_until_healthy_times_out_and_names_the_stuck_containers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一直不健康时要报出是哪一个、卡在什么状态，而不是只说超时。"""
+    workspace = _workspace_with(["librechat", "chat-mongodb"])
+    now = [0]
+    monkeypatch.setattr(environment, "_container_health", lambda name: (True, "running", "unhealthy"))
+    monkeypatch.setattr(environment.time, "time", lambda: now[0])
+    monkeypatch.setattr(environment.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + 120))
+
+    with pytest.raises(TimeoutError, match="librechat=unhealthy, chat-mongodb=unhealthy"):
+        workspace.wait_until_healthy(timeout=300)
+
+
+def test_wait_until_healthy_still_fails_on_an_unknown_health_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`unhealthy` 之外的状态仍然立刻失败——上游的判定不该被放宽。"""
+    workspace = _workspace_with(["librechat"])
+    monkeypatch.setattr(environment, "_container_health", lambda name: (True, "running", "dead"))
+
+    with pytest.raises(RuntimeError, match="unexpected health status: dead"):
+        workspace.wait_until_healthy(timeout=300)

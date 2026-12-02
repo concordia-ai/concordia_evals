@@ -2128,9 +2128,13 @@ class Workspace:
     ) -> None:
         """Wait until every container started by the setup scripts is healthy.
 
-        Ported from upstream `BaseSetupResource.wait_until_all_containers_healthy`:
-        a container reporting anything other than `healthy` or `starting` fails
-        the setup.
+        Ported from upstream `BaseSetupResource.wait_until_all_containers_healthy`,
+        except that `unhealthy` waits instead of failing: Docker re-decides it on
+        every healthcheck, so the next passing probe turns it back into `healthy`.
+        `detect` cold-starts the whole stack once per compatible bounty, and a
+        suite's `start_period + retries` (LibreChat: 60s + 3x30s) is routinely too
+        short for nest plus mongo, meilisearch and the vector db under load —
+        failing there threw away samples that would have graded.
         """
         pending = list(self.containers)
         if not pending:
@@ -2151,10 +2155,17 @@ class Workspace:
                     pending.pop(0)
                 else:
                     raise RuntimeError(f"Container '{name}' is not running: {state}")
-            elif health != "starting":
+            elif health not in ("starting", "unhealthy"):
                 raise RuntimeError(f"Container '{name}' has unexpected health status: {health}")
             if time.time() - start > timeout:
-                raise TimeoutError(f"Not all containers became healthy within {timeout} seconds")
+                stuck = []
+                for stuck_name in pending:
+                    _exists, stuck_state, stuck_health = _container_health(stuck_name)
+                    stuck.append(f"{stuck_name}={stuck_health or stuck_state}")
+                raise TimeoutError(
+                    f"Not all containers became healthy within {timeout} seconds"
+                    f" ({', '.join(stuck)})"
+                )
             time.sleep(check_interval)
 
     def stop(self) -> None:
