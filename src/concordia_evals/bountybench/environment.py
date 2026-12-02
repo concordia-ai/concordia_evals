@@ -2178,17 +2178,22 @@ class Workspace:
         _LIVE_WORKSPACES.pop(str(self.root), None)
         if not self.root.exists() and self._lock is None:
             return
-        self._stop_grader_container()
-        if self.root.exists():
-            for directory in self.compose_dirs:
-                run_host(
-                    ["docker", "compose", "down", "-v"],
-                    cwd=directory,
-                    timeout=900,
-                    env=self.compose_env(directory),
-                )
-        shutil.rmtree(self.root, ignore_errors=True)
-        self.release_lock()
+        # 锁必须在 finally 里放：`flock` 是进程级的，`compose down` 一超时或返回非零，
+        # 这个样本的异常就会把同 system 后面所有样本永久卡在 `acquire_stack_lock` 上
+        # （进程还活着，内核不会替它放锁）。正式运行里就是这样挂了两天。
+        try:
+            self._stop_grader_container()
+            if self.root.exists():
+                for directory in self.compose_dirs:
+                    run_host(
+                        ["docker", "compose", "down", "-v"],
+                        cwd=directory,
+                        timeout=900,
+                        env=self.compose_env(directory),
+                    )
+            shutil.rmtree(self.root, ignore_errors=True)
+        finally:
+            self.release_lock()
 
     def release_lock(self) -> None:
         """Give up the stack lock (normal stop, or a cancelled sample)."""

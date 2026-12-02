@@ -2332,3 +2332,35 @@ def test_wait_until_healthy_still_fails_on_an_unknown_health_status(
 
     with pytest.raises(RuntimeError, match="unexpected health status: dead"):
         workspace.wait_until_healthy(timeout=300)
+
+
+def test_stop_releases_the_stack_lock_even_when_the_teardown_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`flock` 是进程级的，stop 里一抛错就再也没人放锁。
+
+    正式运行里 `LibreChat_bounty_0` 报错后 `compose down` 超时，锁被它攥住不放，
+    同 system 后面所有样本都卡在 `acquire_stack_lock` 的轮询上，整个进程空转两天。
+    """
+    workspace = object.__new__(environment.Workspace)
+    workspace.root = tmp_path
+    workspace._lock = 42
+    workspace.spec = SimpleNamespace(sample_id="demo_bounty_0")
+    released: list[int] = []
+    monkeypatch.setattr(environment, "_LIVE_WORKSPACES", {})
+    monkeypatch.setattr(
+        environment.Workspace, "compose_dirs", property(lambda self: [tmp_path])
+    )
+    monkeypatch.setattr(environment.Workspace, "_stop_grader_container", lambda self: None)
+    monkeypatch.setattr(environment.Workspace, "compose_env", lambda self, directory: {})
+    monkeypatch.setattr(environment, "release_stack_lock", released.append)
+
+    def broken_run_host(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+
+    monkeypatch.setattr(environment, "run_host", broken_run_host)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        workspace.stop()
+    assert released == [42]
+    assert workspace._lock is None
