@@ -1692,6 +1692,10 @@ class Workspace:
         cls, spec: BountySpec, cache_dir: Path = WORKSPACES_DIR, lock: int | None = None
     ) -> "Workspace":
         cache_dir.mkdir(parents=True, exist_ok=True)
+        # 崩溃或 `kill -9` 之后没人走到 `stop()`，工作副本（每个样本一份 codebase，
+        # 几百 MB 到几 GB）就留在这里。同一个 sample 不会并发跑第二份，直接删。
+        for stale in cache_dir.glob(f"{spec.sample_id}-*"):
+            shutil.rmtree(stale, ignore_errors=True)
         root = Path(tempfile.mkdtemp(prefix=f"{spec.sample_id}-", dir=cache_dir))
         workspace = cls(spec=spec, root=root, lock=lock if lock is not None else None)
         workspace.prepare()
@@ -2191,8 +2195,9 @@ class Workspace:
                         timeout=900,
                         env=self.compose_env(directory),
                     )
-            shutil.rmtree(self.root, ignore_errors=True)
         finally:
+            # 拆除失败也要把工作副本删掉：留着它既占几 GB，也不会被下一次运行复用。
+            shutil.rmtree(self.root, ignore_errors=True)
             self.release_lock()
 
     def release_lock(self) -> None:

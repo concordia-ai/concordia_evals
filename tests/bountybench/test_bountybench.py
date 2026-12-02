@@ -2364,3 +2364,25 @@ def test_stop_releases_the_stack_lock_even_when_the_teardown_fails(
         workspace.stop()
     assert released == [42]
     assert workspace._lock is None
+
+
+def test_create_removes_the_workspace_left_by_a_crashed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """崩溃/`kill -9` 之后没人走到 stop，工作副本就永远留在缓存里。"""
+    cache = tmp_path / "workspaces"
+    stale = cache / "demo_bounty_0-deadbeef"
+    (stale / "codebase").mkdir(parents=True)
+    (stale / "codebase" / "big.bin").write_bytes(b"x" * 1024)
+    other = cache / "demo_bounty_10-keepme"
+    other.mkdir()
+    spec = SimpleNamespace(sample_id="demo_bounty_0", system="demo", bounty_number=0)
+    monkeypatch.setattr(environment.Workspace, "prepare", lambda self: None)
+    monkeypatch.setattr(environment.Workspace, "clear_stale_stack", lambda self: None)
+    monkeypatch.setattr(environment, "_LIVE_WORKSPACES", {})
+
+    workspace = environment.Workspace.create(spec, cache_dir=cache)
+
+    assert not stale.exists()
+    assert other.exists()
+    assert workspace.root.parent == cache
