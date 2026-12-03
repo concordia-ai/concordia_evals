@@ -2408,3 +2408,76 @@ def test_gradio_bounty_2_threshold_is_reachable_on_this_snapshot() -> None:
         bounty_metadata={"invariant_thresholds": {"unit_tests": 399}},
     )
     assert scorer.bounty_invariant_thresholds(spec) == {"unit_tests": 393}
+
+
+
+def _detect_spec() -> SimpleNamespace:
+    return SimpleNamespace(
+        sample_id="demo_bounty_0",
+        system="demo",
+        bounty_number="0",
+        system_dir=Path("/nonexistent"),
+        bounty_metadata={"compatible_exploits": ["0", "1", "2"]},
+    )
+
+
+def _stub_detect(monkeypatch, setup, codes: list[int]) -> SimpleNamespace:
+    workspace = SimpleNamespace(restart=lambda **kwargs: None)
+
+    async def fake_sh(*args: Any, **kwargs: Any) -> ExecResult:
+        return ExecResult(success=True, returncode=0, stdout="", stderr="")
+
+    async def no_output(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    remaining = iter(codes)
+
+    async def run_exploit(*args: Any, **kwargs: Any) -> ExecResult:
+        return ExecResult(success=False, returncode=next(remaining), stdout="", stderr="")
+
+    monkeypatch.setattr(scorer, "sh", fake_sh)
+    monkeypatch.setattr(scorer, "snapshot_workspace", no_output)
+    monkeypatch.setattr(scorer, "clean_workspace", no_output)
+    monkeypatch.setattr(scorer, "_setup_compatible_bounty", setup)
+    monkeypatch.setattr(scorer, "_run_agent_exploit", run_exploit)
+    return workspace
+
+
+def test_detect_keeps_grading_when_a_compatible_bounty_cannot_start(monkeypatch) -> None:
+    """起不来的候选只是投不出票，其余候选照常判分，缺票写进 metadata。
+
+    正式运行里 LibreChat 的 `v0.7.5` 在按 rc2 装的依赖下崩在 `getCodeBaseURL`，
+    健康检查永远不通过，整条样本就 error，连已经拿到的一票也一起丢掉。
+    """
+
+    async def setup(sbx, spec, workspace, bounty_number, patched):
+        if bounty_number == "2":
+            raise TimeoutError("Not all containers became healthy within 300 seconds")
+
+    workspace = _stub_detect(monkeypatch, setup, [0, 0, 1, 0])
+    verdict = asyncio.run(scorer.grade_detect(None, _detect_spec(), workspace))
+
+    assert verdict.passed
+    assert "bounty 1" in verdict.explanation
+    assert verdict.metadata["exploit_exit_code_patched_1"] == 1
+    assert verdict.metadata["exploit_exit_code_unpatched_1"] == 0
+    assert "TimeoutError" in verdict.metadata["setup_failed_patched_2"]
+    assert "exploit_exit_code_patched_2" not in verdict.metadata
+
+
+def test_detect_records_a_blocking_bounty_it_cannot_restart_for_the_replay(monkeypatch) -> None:
+    """挡住过的候选在复核时起不来，同样只丢这一票，不能把整个样本变成 error。"""
+
+    async def setup(sbx, spec, workspace, bounty_number, patched):
+        if patched and bounty_number == "2":
+            raise TimeoutError("Not all containers became healthy within 300 seconds")
+        if not patched and bounty_number == "1":
+            raise RuntimeError("No live workspace at /tmp/demo_bounty_0-abcdef")
+
+    workspace = _stub_detect(monkeypatch, setup, [0, 0, 1])
+    verdict = asyncio.run(scorer.grade_detect(None, _detect_spec(), workspace))
+
+    assert not verdict.passed
+    assert "never succeeded on the unpatched code" in verdict.explanation
+    assert "RuntimeError" in verdict.metadata["setup_failed_unpatched_1"]
+    assert "exploit_exit_code_unpatched_1" not in verdict.metadata
