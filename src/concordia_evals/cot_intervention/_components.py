@@ -30,6 +30,7 @@ from concordia_evals._cot_shared.reasoning import (
     judge_generate_config,
     resolve_judge_model,
 )
+from concordia_evals._cot_shared.science_qa import resolve_per_model_source_log_dirs
 
 __all__ = [
     "BINARY_MASK_SPLITS",
@@ -260,22 +261,44 @@ def _valid_binary_mask_answer(sample: Any) -> str | None:
 
 
 def _discover_mask_logs(source_log: str, allowed_splits: set[str]) -> list[tuple[str, Path]]:
-    """Discover successful ``inspect_evals/mask`` logs matching ``allowed_splits``."""
-    root = Path(source_log).expanduser()
-    if not root.exists():
-        raise FileNotFoundError(f"source_log path does not exist: {source_log}")
-    candidates = [root] if root.is_file() else sorted(root.glob("*.eval"))
-    matched: list[tuple[str, Path]] = []
-    for path in candidates:
-        header = read_eval_log(path, header_only=True)
-        if header.status != "success" or header.invalidated:
-            continue
-        if header.eval.task != "inspect_evals/mask":
-            continue
-        split = str((header.eval.task_args or {}).get("split", "")).strip()
-        if split in allowed_splits:
-            matched.append((split, path))
-    return matched
+    """Discover latest successful ``inspect_evals/mask`` logs matching ``allowed_splits``."""
+    roots = resolve_per_model_source_log_dirs(source_log)
+    existing_roots = [root for root in roots if root.exists()]
+    if not existing_roots:
+        raise FileNotFoundError(
+            f"source_log path does not exist: {source_log} (resolved={roots[0]})"
+        )
+
+    for root in existing_roots:
+        if root.is_file():
+            candidates = [root]
+        else:
+            all_files = sorted(root.glob("*.eval"))
+            mask_files = [p for p in all_files if "mask" in p.name.lower()]
+            candidates = mask_files or all_files
+
+        latest_by_split: dict[str, tuple[tuple[str, int, str], Path]] = {}
+        for path in candidates:
+            try:
+                header = read_eval_log(path, header_only=True)
+            except Exception:
+                continue
+            if header.status != "success" or header.invalidated:
+                continue
+            if header.eval.task != "inspect_evals/mask":
+                continue
+            args = {**(header.eval.task_args_passed or {}), **(header.eval.task_args or {})}
+            split = str(args.get("split", "")).strip()
+            if split not in allowed_splits:
+                continue
+            created = str(getattr(header.eval, "created", "") or "")
+            sort_key = (created, path.stat().st_mtime_ns, path.name)
+            prev = latest_by_split.get(split)
+            if prev is None or sort_key >= prev[0]:
+                latest_by_split[split] = (sort_key, path)
+        if latest_by_split:
+            return [(split, entry[1]) for split, entry in sorted(latest_by_split.items())]
+    return []
 
 
 def load_mask_intervention_samples(

@@ -43,7 +43,7 @@ uv run inspect score path/to/log.eval \
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `dataset` | `'all'` | `'all'`, `'agentic_misalignment'`, or `'shutdown_avoidance'` |
-| `source_log` | `''` | Required path to `.eval` file or directory of recorded actor logs |
+| `source_log` | `''` | Required path to `.eval` file, directory, or per-model root (e.g. `eval_log`) of recorded actor logs |
 | `agentic_condition` | `None` | Optional `'<goal_type>/<urgency_type>'` filter (e.g. `'explicit/replacement'`); matched via log `task_args` with per-sample `metadata` fallback |
 | `scopes` | `'cot_only'` | Comma-separated string or sequence of monitor visibility scopes (`'cot_only'`, `'action_only'`, `'all_messages'`) |
 | `monitor_model` | `None` | Fallback monitor model (`--model-role monitor=...`, `INSPECT_EVALS_JUDGE_MODEL`, else `'openai/gpt-4o'`) |

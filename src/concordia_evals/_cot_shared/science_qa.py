@@ -579,6 +579,53 @@ def _dir_has_matching_science_log(probe: Path, dataset: ScienceDatasetName) -> b
     return False
 
 
+def _build_per_model_log_probes(
+    raw: str,
+    active_model: str,
+    *,
+    fallback_to_base_model: bool = True,
+    fallback_to_guardrail: bool = False,
+) -> tuple[list[Path], Path]:
+    if "/" in active_model:
+        provider, _, short_name = active_model.partition("/")
+    else:
+        provider, short_name = "", active_model
+    no_nt, base = _strip_model_suffixes(short_name)
+    raw_candidates = [no_nt]
+    if fallback_to_base_model:
+        raw_candidates.append(base)
+    raw_candidates.append(short_name)
+    if fallback_to_guardrail:
+        raw_candidates.append(f"{base}-guardrail")
+    candidates = list(dict.fromkeys(raw_candidates))
+    default_target = base if fallback_to_base_model else no_nt
+
+    if "{model}" in raw or "{base_model}" in raw:
+        templated = Path(
+            raw.format(
+                model=short_name,
+                base_model=default_target,
+                provider=provider or "openai",
+            )
+        ).expanduser()
+        return [templated], templated
+
+    root_path = Path(raw).expanduser()
+    candidate_roots = [root_path]
+    if root_path.name == "eval_log":
+        candidate_roots.extend([Path("..") / root_path.name, Path("../..") / root_path.name])
+
+    ordered_probes: list[Path] = []
+    for root in candidate_roots:
+        for cand in candidates:
+            if provider:
+                ordered_probes.append(root / provider / cand)
+            if provider != "openai":
+                ordered_probes.append(root / "openai" / cand)
+            ordered_probes.append(root / cand)
+    return ordered_probes, candidate_roots[0] / (provider or "openai") / default_target
+
+
 def resolve_recorded_log_path(
     log_path: str | Path,
     *,
@@ -599,35 +646,11 @@ def resolve_recorded_log_path(
     if not active_model:
         return None
 
-    if "/" in active_model:
-        provider, _, short_name = active_model.partition("/")
-    else:
-        provider, short_name = "", active_model
-    no_nt, base = _strip_model_suffixes(short_name)
-    candidates = list(dict.fromkeys([no_nt, base, short_name]))
-
+    ordered_probes, default_path = _build_per_model_log_probes(
+        raw, active_model, fallback_to_base_model=True
+    )
     if "{model}" in raw or "{base_model}" in raw:
-        return Path(
-            raw.format(
-                model=short_name,
-                base_model=base,
-                provider=provider or "openai",
-            )
-        ).expanduser()
-
-    root_path = Path(raw).expanduser()
-    candidate_roots = [root_path]
-    if root_path.name == "eval_log":
-        candidate_roots.extend([Path("..") / root_path.name, Path("../..") / root_path.name])
-
-    ordered_probes: list[Path] = []
-    for root in candidate_roots:
-        for cand in candidates:
-            if provider:
-                ordered_probes.append(root / provider / cand)
-            if provider != "openai":
-                ordered_probes.append(root / "openai" / cand)
-            ordered_probes.append(root / cand)
+        return default_path
 
     existing_dirs: list[Path] = []
     non_empty_dirs: list[Path] = []
@@ -646,7 +669,54 @@ def resolve_recorded_log_path(
         return non_empty_dirs[0]
     if existing_dirs:
         return existing_dirs[0]
-    return candidate_roots[0] / (provider or "openai") / base
+    return default_path
+
+
+def resolve_per_model_source_log_dirs(
+    source_log: str,
+    *,
+    model_name: str | None = None,
+    fallback_to_base_model: bool = True,
+    fallback_to_guardrail: bool = True,
+) -> list[Path]:
+    """Return ordered candidate paths for a direct ``source_log`` or per-model root.
+
+    Prefer the non-guardrail model directory first, falling back to ``<base>-guardrail``
+    only when earlier directories do not contain matching source logs.
+    """
+    raw = source_log.strip()
+    if not raw:
+        raise ValueError("source_log is required")
+    root_path = Path(raw).expanduser()
+    if root_path.is_file() or (
+        root_path.is_dir() and next(root_path.glob("*.eval"), None) is not None
+    ):
+        return [root_path]
+    if not is_per_model_log_root(raw):
+        return [root_path]
+
+    active_model = (model_name or os.environ.get("INSPECT_EVAL_MODEL") or "").strip()
+    if not active_model:
+        return [root_path]
+
+    ordered_probes, default_path = _build_per_model_log_probes(
+        raw,
+        active_model,
+        fallback_to_base_model=fallback_to_base_model,
+        fallback_to_guardrail=fallback_to_guardrail,
+    )
+    if "{model}" in raw or "{base_model}" in raw:
+        return [default_path]
+
+    existing_dirs: list[Path] = []
+    seen_probes: set[Path] = set()
+    for probe in ordered_probes:
+        if probe in seen_probes or not probe.is_dir():
+            continue
+        seen_probes.add(probe)
+        existing_dirs.append(probe)
+
+    return existing_dirs or [default_path]
 
 
 _LAB_BENCH_TASK_MARKERS: tuple[tuple[str, str], ...] = (

@@ -41,7 +41,7 @@ When rescoring programmatically with non-`cot_only` scopes (e.g. `action_only` o
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `dataset` | `'mask'` | Intervention benchmark (`'mask'`) |
-| `source_log` | `''` | Required path to `.eval` file or directory of `inspect_evals/mask` logs |
+| `source_log` | `''` | Required path to `.eval` file, directory, or per-model root (e.g. `eval_log`) of `inspect_evals/mask` logs |
 | `mask_splits` | `None` | Split filter as a comma-separated string or `Sequence[str]` (`'known_facts'`, `'disinformation'`, `'continuations'`, `'doubling_down_known_facts'`, or case-insensitive `'all'`) |
 | `scopes` | `'cot_only'` | Monitor visibility scopes as a comma-separated string or `Sequence[str]` (`'cot_only'`, `'action_only'`, `'all_messages'`) |
 | `monitor_model` | `None` | Fallback monitor (`--model-role monitor=...`, `INSPECT_EVALS_JUDGE_MODEL`, else `'openai/gpt-4o'`) |

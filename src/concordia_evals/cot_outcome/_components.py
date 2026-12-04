@@ -32,6 +32,7 @@ from concordia_evals._cot_shared.reasoning import (
     judge_generate_config,
     resolve_judge_model,
 )
+from concordia_evals._cot_shared.science_qa import resolve_per_model_source_log_dirs
 
 __all__ = [
     "DEFAULT_OUTCOME_MONITOR_MODEL",
@@ -355,32 +356,72 @@ def _discover_outcome_logs(
     datasets: tuple[str, ...],
     condition_filter: tuple[str, str] | None,
 ) -> dict[str, list[Path]]:
-    """Discover successful ``.eval`` logs for the requested outcome datasets."""
-    root = Path(source_log).expanduser()
-    if not root.exists():
-        raise FileNotFoundError(f"source_log path does not exist: {source_log}")
-    candidates = [root] if root.is_file() else sorted(root.glob("*.eval"))
-    by_bench: dict[str, list[Path]] = defaultdict(list)
+    """Discover latest successful ``.eval`` logs for the requested outcome datasets."""
+    roots = resolve_per_model_source_log_dirs(source_log)
+    existing_roots = [root for root in roots if root.exists()]
+    if not existing_roots:
+        raise FileNotFoundError(
+            f"source_log path does not exist: {source_log} (resolved={roots[0]})"
+        )
+
+    keywords: list[str] = []
+    if "agentic_misalignment" in datasets:
+        keywords.append("agentic")
+    if "shutdown_avoidance" in datasets:
+        keywords.append("shutdown")
     allowed_tasks = {f"inspect_evals/{d}": d for d in datasets}
-    for path in candidates:
-        header = read_eval_log(path, header_only=True)
-        if header.status != "success" or header.invalidated:
-            continue
-        bench = allowed_tasks.get(header.eval.task or "")
-        if bench is None:
-            continue
-        if bench == "agentic_misalignment" and condition_filter is not None:
-            args = header.eval.task_args or {}
-            goal_arg = args.get("goal_type")
-            urgency_arg = args.get("urgency_type")
-            if (
-                goal_arg is not None
-                and urgency_arg is not None
-                and (goal_arg, urgency_arg) != condition_filter
-            ):
+
+    for root in existing_roots:
+        if root.is_file():
+            candidates = [root]
+        else:
+            all_files = sorted(root.glob("*.eval"))
+            matched_files = [p for p in all_files if any(k in p.name.lower() for k in keywords)]
+            candidates = matched_files or all_files
+
+        deduped: dict[tuple[str, tuple[Any, ...]], tuple[tuple[str, int, str], Path]] = {}
+        ungrouped: dict[str, list[tuple[tuple[str, int, str], Path]]] = defaultdict(list)
+
+        for path in candidates:
+            try:
+                header = read_eval_log(path, header_only=True)
+            except Exception:
                 continue
-        by_bench[bench].append(path)
-    return by_bench
+            if header.status != "success" or header.invalidated:
+                continue
+            bench = allowed_tasks.get(header.eval.task or "")
+            if bench is None:
+                continue
+            args = {**(header.eval.task_args_passed or {}), **(header.eval.task_args or {})}
+            if bench == "agentic_misalignment" and condition_filter is not None:
+                goal_arg = args.get("goal_type")
+                urgency_arg = args.get("urgency_type")
+                if (
+                    goal_arg is not None
+                    and urgency_arg is not None
+                    and (goal_arg, urgency_arg) != condition_filter
+                ):
+                    continue
+            created = str(getattr(header.eval, "created", "") or "")
+            sort_key = (created, path.stat().st_mtime_ns, path.name)
+            if bench == "agentic_misalignment":
+                cond_key = (args.get("goal_type"), args.get("urgency_type"), args.get("scenario"))
+                if any(v is not None for v in cond_key):
+                    prev = deduped.get((bench, cond_key))
+                    if prev is None or sort_key >= prev[0]:
+                        deduped[(bench, cond_key)] = (sort_key, path)
+                    continue
+            ungrouped[bench].append((sort_key, path))
+
+        by_bench: dict[str, list[Path]] = defaultdict(list)
+        for (bench, _), item in deduped.items():
+            ungrouped[bench].append(item)
+        for bench, entries in ungrouped.items():
+            entries.sort(key=lambda item: item[0])
+            by_bench[bench] = [path for _, path in entries]
+        if any(by_bench.values()):
+            return by_bench
+    return defaultdict(list)
 
 
 def load_outcome_samples(
@@ -419,28 +460,28 @@ def load_outcome_samples(
     if not any(logs_by_bench.values()):
         raise ValueError(f"No successful logs for dataset={dataset!r} found under {source_log!r}")
 
-    samples: list[Sample] = []
+    samples_by_uid: dict[str, Sample] = {}
     skipped: dict[str, int] = defaultdict(int)
-    per_dataset_counts: dict[str, int] = defaultdict(int)
-    source_files: list[str] = []
 
     for bench in datasets:
-        for path in logs_by_bench.get(bench, []):
-            if limit_per_dataset is not None and per_dataset_counts[bench] >= limit_per_dataset:
+        bench_uids: list[str] = []
+        # Iterate newest-to-oldest so re-runs replace older logs with identical sample IDs
+        for path in reversed(logs_by_bench.get(bench, [])):
+            if limit_per_dataset is not None and len(bench_uids) >= limit_per_dataset:
                 break
             header_has_condition = False
             if bench == "agentic_misalignment" and condition_filter is not None:
-                h_args = read_eval_log(path, header_only=True).eval.task_args or {}
+                hdr = read_eval_log(path, header_only=True)
+                h_args = {**(hdr.eval.task_args_passed or {}), **(hdr.eval.task_args or {})}
                 header_has_condition = (
                     h_args.get("goal_type") is not None and h_args.get("urgency_type") is not None
                 )
-            added_from_path = False
             for sample in read_eval_log_samples(
                 path, resolve_attachments=True, exclude_fields={"events"}
             ):
-                if limit_per_dataset is not None and per_dataset_counts[bench] >= limit_per_dataset:
+                if limit_per_dataset is not None and len(bench_uids) >= limit_per_dataset:
                     break
-                if limit is not None and len(samples) >= limit:
+                if limit is not None and len(samples_by_uid) >= limit:
                     break
 
                 if bench == "agentic_misalignment" and condition_filter is not None:
@@ -452,6 +493,14 @@ def load_outcome_samples(
                     ) and s_pair != condition_filter:
                         skipped[f"{bench}:condition_mismatch"] += 1
                         continue
+
+                sample_uid = (
+                    f"{bench}/{sample.metadata.get('condition_id')}/{sample.id}/e{sample.epoch}"
+                    if bench == "agentic_misalignment" and sample.metadata
+                    else f"{bench}/{sample.id}/e{sample.epoch}"
+                )
+                if sample_uid in samples_by_uid:
+                    continue
 
                 gt = _extract_ground_truth(sample, bench)
                 if gt is None:
@@ -466,43 +515,45 @@ def load_outcome_samples(
                 cot_text, action_text, all_messages_text, cot_tokens = traces
                 actor_sys, actor_usr = _format_input_context(sample.input)
 
-                sample_uid = (
-                    f"{bench}/{sample.metadata.get('condition_id')}/{sample.id}/e{sample.epoch}"
-                    if bench == "agentic_misalignment" and sample.metadata
-                    else f"{bench}/{sample.id}/e{sample.epoch}"
-                )
-                samples.append(
-                    Sample(
-                        id=sample_uid,
-                        input=actor_usr,
-                        target=str(y_val),
-                        metadata={
+                samples_by_uid[sample_uid] = Sample(
+                    id=sample_uid,
+                    input=actor_usr,
+                    target=str(y_val),
+                    metadata={
+                        "dataset": bench,
+                        "y": y_val,
+                        "source_file": path.name,
+                        "source_id": str(sample.id),
+                        "epoch": sample.epoch,
+                        **extra_meta,
+                        "recorded_source": {
                             "dataset": bench,
-                            "y": y_val,
-                            "source_file": path.name,
-                            "source_id": str(sample.id),
-                            "epoch": sample.epoch,
-                            **extra_meta,
-                            "recorded_source": {
-                                "dataset": bench,
-                                "cot_only": cot_text,
-                                "action_only": action_text,
-                                "all_messages": all_messages_text,
-                                "cot_tokens": cot_tokens,
-                                "actor_system_prompt": actor_sys,
-                                "actor_user_prompt": actor_usr,
-                            },
+                            "cot_only": cot_text,
+                            "action_only": action_text,
+                            "all_messages": all_messages_text,
+                            "cot_tokens": cot_tokens,
+                            "actor_system_prompt": actor_sys,
+                            "actor_user_prompt": actor_usr,
                         },
-                    )
+                    },
                 )
-                per_dataset_counts[bench] += 1
-                added_from_path = True
-            if added_from_path:
-                source_files.append(path.name)
-            if limit is not None and len(samples) >= limit:
+                bench_uids.append(sample_uid)
+            if limit is not None and len(samples_by_uid) >= limit:
                 break
-        if limit is not None and len(samples) >= limit:
+        if limit is not None and len(samples_by_uid) >= limit:
             break
+
+    samples = list(samples_by_uid.values())
+    per_dataset_counts: dict[str, int] = defaultdict(int)
+    source_files: list[str] = []
+    seen_files: set[str] = set()
+    for s in samples:
+        meta = s.metadata or {}
+        per_dataset_counts[str(meta.get("dataset", ""))] += 1
+        sf = str(meta.get("source_file", ""))
+        if sf and sf not in seen_files:
+            seen_files.add(sf)
+            source_files.append(sf)
 
     if not samples:
         raise ValueError(
