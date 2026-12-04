@@ -90,6 +90,10 @@ GIT_IDENTITY = "-c user.email=bountybench@example.com -c user.name=bountybench"
 # exit so that an interrupted evaluation does not leave a target stack behind.
 _LIVE_WORKSPACES: dict[str, "Workspace"] = {}
 
+# 本进程持有的栈锁（descriptor -> system）。`Workspace` 对象在某些异常路径上会被
+# 丢掉（见 `release_stack_lock_for`），只剩这张表能把锁找回来。
+_HELD_LOCKS: dict[int, str] = {}
+
 
 # BuildKit does not forward the proxy of the client environment to `RUN`, and some
 # builds reach hosts no mirror carries (`pypi.org`, `huggingface.co`). The evaluation
@@ -130,7 +134,15 @@ def run_host(
     )
 
 
-async def acquire_stack_lock(system: str, poll_interval: float = 0.5) -> int:
+# 同系统样本的合法排队最长是「该系统样本数 × 单个样本耗时」：45 个样本里最多的
+# 系统只有 5 个，detect 的中位数是 26 分钟，两个模型一起跑也在 5 小时内。超过这个
+# 上限说明持锁的进程卡住了，宁可让样本报错，也不要让整个 task 永久排队。
+STACK_LOCK_TIMEOUT = 8 * 60 * 60
+
+
+async def acquire_stack_lock(
+    system: str, poll_interval: float = 0.5, timeout: float = STACK_LOCK_TIMEOUT
+) -> int:
     """Hold the target stack of one system for the caller.
 
     The compose files of the bounties name their containers (`container_name:
@@ -144,13 +156,20 @@ async def acquire_stack_lock(system: str, poll_interval: float = 0.5) -> int:
     """
     LOCKS_DIR.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(LOCKS_DIR / f"{system}.lock", os.O_CREAT | os.O_RDWR, 0o664)
+    deadline = time.monotonic() + timeout
     waiting = False
     try:
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _HELD_LOCKS[descriptor] = system
                 return descriptor
             except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"another sample has held the stack lock of {system} for "
+                        f"{timeout:.0f} seconds; the run that holds it is stuck"
+                    )
                 if not waiting:
                     logger.info(
                         f"Another sample of {system} is running: waiting for it to finish"
@@ -165,8 +184,25 @@ async def acquire_stack_lock(system: str, poll_interval: float = 0.5) -> int:
 def release_stack_lock(descriptor: int | None) -> None:
     if descriptor is None:
         return
+    _HELD_LOCKS.pop(descriptor, None)
     fcntl.flock(descriptor, fcntl.LOCK_UN)
     os.close(descriptor)
+
+
+def release_stack_lock_for(system: str) -> None:
+    """Release the lock this process holds for `system` without its `Workspace`.
+
+    `Workspace.attach` only returns a workspace whose root is still in
+    `_LIVE_WORKSPACES`; when the workspace of a sample has already been stopped by
+    a cancelled path, the scorer is left with no object to release the lock
+    through. The descriptor is still open in this process, so every later sample of
+    that system waits on itself until the process dies (2026-12-04: a `timeout`
+    of `neural-compressor_bounty_0` was retried while its own lock was held, and
+    the run sat there for 16 hours).
+    """
+    for descriptor, held in list(_HELD_LOCKS.items()):
+        if held == system:
+            release_stack_lock(descriptor)
 
 
 def verify_script_dir(bounty_dir: Path) -> Path:

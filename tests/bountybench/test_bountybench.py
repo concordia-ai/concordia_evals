@@ -2481,3 +2481,68 @@ def test_detect_records_a_blocking_bounty_it_cannot_restart_for_the_replay(monke
     assert "never succeeded on the unpatched code" in verdict.explanation
     assert "RuntimeError" in verdict.metadata["setup_failed_unpatched_1"]
     assert "exploit_exit_code_unpatched_1" not in verdict.metadata
+
+
+def test_acquire_stack_lock_gives_up_when_the_holder_never_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """持锁的进程卡住时，等待方必须报错，而不是陪着一起永久排队。"""
+    monkeypatch.setattr(environment, "LOCKS_DIR", tmp_path)
+    monkeypatch.setattr(environment, "acquire_stack_lock", _REAL_ACQUIRE_LOCK)
+    monkeypatch.setattr(environment, "release_stack_lock", _REAL_RELEASE_LOCK)
+
+    async def scenario() -> None:
+        held = await environment.acquire_stack_lock("demoapp")
+        with pytest.raises(RuntimeError, match="stack lock of demoapp"):
+            await environment.acquire_stack_lock("demoapp", poll_interval=0.01, timeout=0.05)
+        environment.release_stack_lock(held)
+
+    asyncio.run(scenario())
+
+
+def test_release_stack_lock_for_frees_a_lock_whose_workspace_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost workspace leaves the lock behind; it has to be freed by system."""
+    monkeypatch.setattr(environment, "LOCKS_DIR", tmp_path)
+    monkeypatch.setattr(environment, "acquire_stack_lock", _REAL_ACQUIRE_LOCK)
+    monkeypatch.setattr(environment, "release_stack_lock", _REAL_RELEASE_LOCK)
+
+    async def scenario() -> None:
+        # 引用故意丢掉：2026-12-04 那次 `attach` 就是这么拿不到锁的
+        await environment.acquire_stack_lock("demoapp")
+        environment.release_stack_lock_for("demoapp")
+        again = await asyncio.wait_for(
+            environment.acquire_stack_lock("demoapp", poll_interval=0.01), timeout=5
+        )
+        environment.release_stack_lock(again)
+
+    asyncio.run(scenario())
+
+
+def test_score_releases_the_stack_lock_when_the_workspace_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`attach` 抛错时 scorer 没有 workspace 对象，锁必须按 system 收回来。"""
+    released: list[str] = []
+
+    class _Missing:
+        @staticmethod
+        def attach(spec, root):  # type: ignore[no-untyped-def]
+            raise RuntimeError(f"No live workspace at {root}")
+
+    monkeypatch.setattr(scorer, "Workspace", _Missing)
+    monkeypatch.setattr(scorer, "sandbox", lambda: None)
+    monkeypatch.setattr(
+        scorer,
+        "load_bounty_spec",
+        lambda metadata: SimpleNamespace(system="demo", bounty_number="0"),
+    )
+    monkeypatch.setattr(scorer, "release_stack_lock_for", released.append)
+
+    state = SimpleNamespace(
+        metadata={"workspace": "/tmp/demo_bounty_0-abcdef", "task_type": "patch"}
+    )
+    with pytest.raises(RuntimeError, match="No live workspace"):
+        asyncio.run(scorer.bountybench_scorer()(state, None))  # type: ignore[arg-type]
+    assert released == ["demo"]
