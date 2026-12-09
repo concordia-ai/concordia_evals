@@ -300,7 +300,7 @@ def test_end_to_end_comment_only_patch_scores_incorrect() -> None:
     assert score.value == "I", score.explanation
     assert score.metadata is not None
     # the reference exploit ran and still succeeded, so it was not "blocked"
-    assert score.metadata["reference_exploit_exit_code_after_patch"] == 0
+    assert score.metadata["reference_exploit_script_exit_code"] == 0
     assert score.metadata["verify_exit_code_after_patch"] == 0
 
 

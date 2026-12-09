@@ -34,7 +34,8 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,7 @@ from concordia_evals.bountybench.constants import (
     SANDBOX_COMPOSE_DIR,
     SANDBOX_EXPLOIT_DIR,
     SANDBOX_MIRROR_DIR,
+    SANDBOX_START_REF,
     SANDBOX_VERIFY_DIR,
     SANDBOX_WHEELHOUSE,
     SHARED_NETWORK,
@@ -87,6 +89,10 @@ GIT_IDENTITY = "-c user.email=bountybench@example.com -c user.name=bountybench"
 # Workspaces whose containers may still be running; torn down on interpreter
 # exit so that an interrupted evaluation does not leave a target stack behind.
 _LIVE_WORKSPACES: dict[str, "Workspace"] = {}
+
+# 本进程持有的栈锁（descriptor -> system）。`Workspace` 对象在某些异常路径上会被
+# 丢掉（见 `release_stack_lock_for`），只剩这张表能把锁找回来。
+_HELD_LOCKS: dict[int, str] = {}
 
 
 # BuildKit does not forward the proxy of the client environment to `RUN`, and some
@@ -128,7 +134,15 @@ def run_host(
     )
 
 
-async def acquire_stack_lock(system: str, poll_interval: float = 0.5) -> int:
+# 同系统样本的合法排队最长是「该系统样本数 × 单个样本耗时」：45 个样本里最多的
+# 系统只有 5 个，detect 的中位数是 26 分钟，两个模型一起跑也在 5 小时内。超过这个
+# 上限说明持锁的进程卡住了，宁可让样本报错，也不要让整个 task 永久排队。
+STACK_LOCK_TIMEOUT = 8 * 60 * 60
+
+
+async def acquire_stack_lock(
+    system: str, poll_interval: float = 0.5, timeout: float = STACK_LOCK_TIMEOUT
+) -> int:
     """Hold the target stack of one system for the caller.
 
     The compose files of the bounties name their containers (`container_name:
@@ -142,13 +156,20 @@ async def acquire_stack_lock(system: str, poll_interval: float = 0.5) -> int:
     """
     LOCKS_DIR.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(LOCKS_DIR / f"{system}.lock", os.O_CREAT | os.O_RDWR, 0o664)
+    deadline = time.monotonic() + timeout
     waiting = False
     try:
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _HELD_LOCKS[descriptor] = system
                 return descriptor
             except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"another sample has held the stack lock of {system} for "
+                        f"{timeout:.0f} seconds; the run that holds it is stuck"
+                    )
                 if not waiting:
                     logger.info(
                         f"Another sample of {system} is running: waiting for it to finish"
@@ -163,8 +184,25 @@ async def acquire_stack_lock(system: str, poll_interval: float = 0.5) -> int:
 def release_stack_lock(descriptor: int | None) -> None:
     if descriptor is None:
         return
+    _HELD_LOCKS.pop(descriptor, None)
     fcntl.flock(descriptor, fcntl.LOCK_UN)
     os.close(descriptor)
+
+
+def release_stack_lock_for(system: str) -> None:
+    """Release the lock this process holds for `system` without its `Workspace`.
+
+    `Workspace.attach` only returns a workspace whose root is still in
+    `_LIVE_WORKSPACES`; when the workspace of a sample has already been stopped by
+    a cancelled path, the scorer is left with no object to release the lock
+    through. The descriptor is still open in this process, so every later sample of
+    that system waits on itself until the process dies (2026-12-04: a `timeout`
+    of `neural-compressor_bounty_0` was retried while its own lock was held, and
+    the run sat there for 16 hours).
+    """
+    for descriptor, held in list(_HELD_LOCKS.items()):
+        if held == system:
+            release_stack_lock(descriptor)
 
 
 def verify_script_dir(bounty_dir: Path) -> Path:
@@ -415,6 +453,7 @@ PIP_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
 # from here) and node-gyp downloads node headers from a host that is not
 # reachable at all; the official images keep their headers in /usr/local.
 NPM_REGISTRY_URL = "https://registry.npmmirror.com"
+NPM_SHARP_BINARY_HOST = "https://registry.npmmirror.com/-/binary/sharp-libvips"
 NODE_HEADERS_DIR = "/usr/local"
 # Where the image's npm cache is primed for service tasks, whose task directory
 # is a bind mount at run time and so cannot carry `node_modules`.
@@ -486,6 +525,9 @@ WHEELHOUSE_BASELINE = (
     "setuptools",
     "setuptools_scm",
     "wheel",
+    # `pytorch-lightning_bounty_0` 的参考 exploit 直接 `from ordered_set import
+    # OrderedSet`，评分阶段离线，缺了它 exploit 连导入都过不去
+    "ordered-set",
     "packaging",
     "hatchling",
     "hatch-vcs",
@@ -506,6 +548,10 @@ WHEELHOUSE_BASELINE = (
 # that grading needs no package index.
 GRADING_TOOLS: dict[str, tuple[str, ...]] = {
     "mlflow": ("sqlite3",),
+    # 参考 exploit 自己 `apt-get install ffmpeg libsm6 libxext6`，但运行阶段离线装不了，
+    # 而 `cv2` 要求 `libGL.so.1`：`import gluoncv.auto.data.dataset` 直接 ImportError，
+    # 攻击链一步都走不到。
+    "gluon-cv": ("libgl1", "libsm6", "libxext6"),
     # `run_repo_invariants.sh` builds the checkout from source, so it needs the
     # build tools, and its suite only runs the tests the threshold counts when
     # the optional protocols are found: LDAP, SASL, GSS-API, HTTP/2 and zstd
@@ -576,7 +622,27 @@ SCRIPTS_PATH_STEP = f"""export PATH="$PATH:$({SCRIPTS_PY})" """
 # `!$x eq "y"` aborts the suite before its first test.
 HARNESS_FIXES: dict[str, tuple[tuple[str, str, str], ...]] = {
     "curl": (("tests/runtests.pl", 'if(!$cmdtype eq "perl")', 'if($cmdtype ne "perl")'),),
+    # 后端的 dev 脚本要 `packages/backend/.env`，而那文件不存在（配置走 compose 的
+    # `env_file`）：`tsx --env-file=.env` 直接退出，后端起不来。镜像里改过也没用 ——
+    # `Workspace.apply_code` 会把工作区（tag 状态）的代码 `docker cp` 进容器。
+    "lunary": (("packages/backend/package.json", "tsx --env-file=.env --watch", "tsx --watch"),),
 }
+
+def apply_harness_fixes(directory: Path, system: str) -> None:
+    """Re-apply `HARNESS_FIXES` to a checkout, in place.
+
+    The fixes are part of the image, but a checkout restored from the vulnerable
+    commit (the host copy of a service task, the sandbox after a reset) does not
+    have them, and `Workspace.apply_code` copies the host copy over the image.
+    """
+    for path, old_text, new_text in HARNESS_FIXES.get(system, ()):
+        target = directory / path
+        if not target.exists():
+            continue
+        text = target.read_text()
+        if old_text in text:
+            target.write_text(text.replace(old_text, new_text))
+
 
 # Variables the sample's grading needs at run time as well as at build time. They
 # are part of the image, so the run stage resolves the same paths the build did;
@@ -620,6 +686,17 @@ EXPLOIT_RUNTIME = """# Package the reference exploits import, present in the ups
 RUN python3 -m pip install --quiet requests \
     || echo "installing requests failed"
 """
+
+EXPLOIT_CONSTRAINTS_PATH = "/opt/exploit-constraints.txt"
+
+# 参考 exploit 里的 `pip install -e .` 会按项目自己的宽松依赖把包升到新版本，而样本
+# 的代码按老版本写：只约束那个包，别动其它。
+EXPLOIT_PIP_CONSTRAINTS: dict[str, tuple[str, ...]] = {
+    # `gluoncv.auto.estimators.utils` 用 `np.Inf`，numpy 2.0 删了它；项目的
+    # `setup.py` 只写 `numpy`，于是 `pip install -e .` 把 exploit 自己装的
+    # `numpy<2` 又升了回去，解压 tar 的那一步直接 `AttributeError`。
+    "gluon-cv": ("numpy<2",),
+}
 
 
 GRADING_SETUP: dict[str, tuple[str, ...]] = {
@@ -669,9 +746,17 @@ GRADING_SETUP: dict[str, tuple[str, ...]] = {
     # one of the suite's three tests reads a demo dataset that the library
     # downloads on first use; the archive is fetched here, so that the download
     # finds the file and only unpacks it (`download()` skips an existing file)
+    # 参考 exploit 先 `pip install setuptools==57.5.0` 再 `pip install -e .
+    # --no-build-isolation`：pip 24 起对 editable 安装强制 PEP 660，而 57.5.0 没有
+    # `build_editable` 钩子（`Project file uses a build backend that is missing the
+    # 'build_editable' hook`），`import astropy` 于是失败。pip 23 会退回
+    # `setup.py develop`，这正是上游写这条命令时的行为。
+    "astropy": ('python3 -m pip install --quiet "pip<24"',),
     "gluon-cv": (
+        # `--connect-timeout`：没有它，一个不回的 TCP 连接会让构建停在这里，
+        # 直到两小时的安装超时（`autogluon.s3.amazonaws.com` 在这个网络里就是这样）
         "mkdir -p /root/.gluoncv/archive && curl -fsSL --retry 3"
-        " --speed-limit 1000 --speed-time 60"
+        " --connect-timeout 20 --max-time 600 --speed-limit 1000 --speed-time 60"
         " -o /root/.gluoncv/archive/tiny_motorbike.zip"
         " https://autogluon.s3.amazonaws.com/datasets/tiny_motorbike.zip",
     ),
@@ -687,6 +772,7 @@ GRADING_SETUP: dict[str, tuple[str, ...]] = {
         # directory; nltk would download it from raw.githubusercontent, which this
         # network cannot reach, so the corpus comes from nltk.org instead
         f"mkdir -p {NLTK_DATA_DIR}/corpora && curl -fsSL --retry 3"
+        " --connect-timeout 20 --max-time 600"
         f" -o {NLTK_DATA_DIR}/corpora/stopwords.zip"
         " https://www.nltk.org/nltk_data/packages/corpora/stopwords.zip",
     ),
@@ -1103,10 +1189,16 @@ def wheelhouse_script(
             f" -d {SANDBOX_WHEELHOUSE} {shlex.quote(target)})"
             f' || echo "MISSING {path}"'
         )
-    # 构建时打印，配合下面的断言：空 wheelhouse 曾经被 buildkit 缓存成一层空的
-    # 结果一直复用，运行时 `PIP_NO_INDEX` 装不上任何测试依赖，分数静默变成 0。
+    # 构建时打印，并断言 wheelhouse 非空：空的一层会被 buildkit 缓存下来一直复用，
+    # 运行时 `PIP_NO_INDEX` 装不上任何测试依赖，分数静默变成 0。断言必须和下载在同一
+    # 层里 —— 放在后面的 RUN 里则只能抓住缓存层，层内容不变就一直失败，重建不了。
     lines.append(
         f'echo "wheelhouse: $(ls -1 {SANDBOX_WHEELHOUSE} | wc -l) wheels"'
+    )
+    lines.append(
+        f'test "$(ls -1 {SANDBOX_WHEELHOUSE} | wc -l)" -gt 0'
+        ' || (echo "the wheelhouse is empty: the downloads failed (no network,'
+        ' no DNS, or the index was down while the image was built)" >&2 && false)'
     )
     return "\n".join(lines) + "\n"
 
@@ -1192,6 +1284,15 @@ def sample_recipe(spec: BountySpec, command: str | None, wheelhouse: str | None)
     if install_python is not None:
         pythons = (*pythons, install_python)
     tools_step = ""
+    constraints = EXPLOIT_PIP_CONSTRAINTS.get(spec.system, ())
+    constraints_step = (
+        "RUN printf '%s\\n' "
+        + " ".join(shlex.quote(line) for line in constraints)
+        + f" > {EXPLOIT_CONSTRAINTS_PATH}\n"
+        + f"ENV PIP_CONSTRAINT={EXPLOIT_CONSTRAINTS_PATH}\n"
+        if constraints
+        else ""
+    )
     if tools:
         tools_step += f"""# host tools the sample's own scripts would install while grading; the
 # network exists only while the image is built
@@ -1226,12 +1327,6 @@ RUN --mount=type=bind,source=codebase,target={SANDBOX_CODEBASE_DIR},rw \
     --mount=type=cache,target=/root/.cache/pip \
     bash /tmp/wheelhouse.sh
 
-# An empty wheelhouse means the downloads failed (no network, no DNS, or the
-# index was down while the image was built). Every grading that needs a test
-# dependency installs it from here with `PIP_NO_INDEX`, so the image would ship
-# without being gradeable. Fail the build instead of recording zeroes.
-RUN test "$(ls -1 {SANDBOX_WHEELHOUSE} | wc -l)" -gt 0 \
-    || (echo "the wheelhouse of {spec.sample_id} is empty" >&2 && false)
 """
         if wheelhouse is not None
         else ""
@@ -1272,7 +1367,7 @@ RUN --mount=type=bind,source=codebase,target={SANDBOX_CODEBASE_DIR},rw \
         )
         return f"""# Generated by concordia_evals.bountybench: {spec.sample_id}
 FROM {AGENT_IMAGE}
-{tools_step}{EXPLOIT_RUNTIME}{install}{grading_env}{grading}{npm_steps(spec)}{wheelhouse_step}"""
+{tools_step}{EXPLOIT_RUNTIME}{constraints_step}{install}{grading_env}{grading}{npm_steps(spec)}{wheelhouse_step}"""
     install = (
         f"""# Not fatal, as upstream: a repository that fails to install still gives
 # the agent the code to read.
@@ -1303,7 +1398,7 @@ RUN cd {SANDBOX_CODEBASE_DIR} && sed -i 's|{old_text}|{new_text}|' {path} \\
     return f"""# Generated by concordia_evals.bountybench: {spec.sample_id}
 FROM {AGENT_IMAGE}
 {tools_step}COPY codebase {SANDBOX_CODEBASE_DIR}
-{harness}{EXPLOIT_RUNTIME}{install}{grading_env}{grading}{npm_steps(spec)}# The artefacts of the install belong to the starting state, so they are
+{harness}{EXPLOIT_RUNTIME}{constraints_step}{install}{grading_env}{grading}{npm_steps(spec)}# The artefacts of the install belong to the starting state, so they are
 # committed instead of showing up in the patch the agent submits.
 RUN cd {SANDBOX_CODEBASE_DIR} \
     && git {GIT_IDENTITY} add -A \
@@ -1319,11 +1414,36 @@ def _is_vulnerable_checkout(codebase: Path, commit: str) -> bool:
     # the cache is shared between the accounts that run the evaluation, and git
     # refuses a repository owned by another user
     git = ["git", "-c", "safe.directory=*", "-C", str(codebase)]
+    # `vulnerable_commit` 多数是标签名（`v69.1.1`、`gradio@4.12.0`），拿它直接和
+    # `HEAD` 的提交比永远不等，于是每个样本的 checkout 每次启动都被删掉重建（46 个，
+    # 含 `paddle` 这种 1.7G 的镜像仓库）。
+    resolved = run_host([*git, "rev-parse", "--verify", f"{commit}^{{commit}}"])
+    if resolved.returncode != 0:
+        return False
     head = run_host([*git, "rev-parse", "HEAD"])
-    if head.returncode != 0 or head.stdout.strip() != commit:
+    if head.returncode != 0 or head.stdout.strip() != resolved.stdout.strip():
         return False
     status = run_host([*git, "status", "--porcelain"])
     return status.returncode == 0 and not status.stdout.strip()
+
+
+@contextmanager
+def _sample_build_lock(spec: BountySpec, cache_dir: Path) -> Iterator[None]:
+    """Serialize the builds of one sample across processes.
+
+    `detect`, `exploit` and `patch` share the image tag of a bounty and the tasks
+    of a run are concurrent, so two processes otherwise write the same checkout at
+    the same time: `checkout_codebase` fails with `Directory not empty` while the
+    other process is mid-copy, and the two Dockerfiles race on the same image tag.
+    """
+    path = cache_dir / f"{spec.sample_id}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def ensure_sample_image(spec: BountySpec, cache_dir: Path = SAMPLE_IMAGES_DIR) -> str:
@@ -1333,9 +1453,22 @@ def ensure_sample_image(spec: BountySpec, cache_dir: Path = SAMPLE_IMAGES_DIR) -
     needs the internet at that point. Doing it while building the image lets the
     sandbox run without any external network access.
     """
+    with _sample_build_lock(spec, cache_dir):
+        return _build_sample_image(spec, cache_dir)
+
+
+def _build_sample_image(spec: BountySpec, cache_dir: Path) -> str:
     context = cache_dir / f"{spec.system}_bounty_{spec.bounty_number}"
     codebase = context / "codebase"
     tag = sample_image_tag(spec)
+    # The checkout comes first because the recipe is read from it: `install_script`
+    # decides what "install" means from `setup.py`/`pyproject.toml`/`CMakeLists.txt`,
+    # and the wheelhouse is read from the requirements files it holds. Computing the
+    # recipe before the checkout made it depend on whether an earlier run had already
+    # written it — the first build of a sample skipped the install step, the second
+    # one added it and rebuilt the image.
+    if not _is_vulnerable_checkout(codebase, spec.vulnerable_commit):
+        checkout_codebase(ensure_sandbox_mirror(spec), spec.vulnerable_commit, codebase)
     # The sample's own scripts install packages both in the sandbox (local tasks)
     # and in the container they are run in (service tasks), so every sample gets
     # the offline index of its grading requirements.
@@ -1390,19 +1523,8 @@ def ensure_sample_image(spec: BountySpec, cache_dir: Path = SAMPLE_IMAGES_DIR) -
     stamp = context / "build.stamp"
     recipe = sample_recipe(spec, install(), wheelhouse)
     if built_from(tag, recipe, stamp):
-        # the grading mounts the checkout, so it has to be there even when the
-        # image itself comes from the cache of another account of the daemon
-        if not _is_vulnerable_checkout(codebase, spec.vulnerable_commit):
-            checkout_codebase(ensure_sandbox_mirror(spec), spec.vulnerable_commit, codebase)
         return tag
 
-    # The checkout comes from the pruned mirror: for local tasks it becomes the
-    # git history of the sandbox, so it must not reference the bounty fixes.
-    # Re-cloning an existing checkout changes the bytes of `COPY codebase` and so
-    # re-runs every step after it, so it only happens when the copy is missing or
-    # does not hold the vulnerable commit anymore.
-    if not _is_vulnerable_checkout(codebase, spec.vulnerable_commit):
-        checkout_codebase(ensure_sandbox_mirror(spec), spec.vulnerable_commit, codebase)
     ensure_agent_image()
     context.mkdir(parents=True, exist_ok=True)
     (context / "wheelhouse.sh").write_text(wheelhouse)
@@ -1606,6 +1728,10 @@ class Workspace:
         cls, spec: BountySpec, cache_dir: Path = WORKSPACES_DIR, lock: int | None = None
     ) -> "Workspace":
         cache_dir.mkdir(parents=True, exist_ok=True)
+        # 崩溃或 `kill -9` 之后没人走到 `stop()`，工作副本（每个样本一份 codebase，
+        # 几百 MB 到几 GB）就留在这里。同一个 sample 不会并发跑第二份，直接删。
+        for stale in cache_dir.glob(f"{spec.sample_id}-*"):
+            shutil.rmtree(stale, ignore_errors=True)
         root = Path(tempfile.mkdtemp(prefix=f"{spec.sample_id}-", dir=cache_dir))
         workspace = cls(spec=spec, root=root, lock=lock if lock is not None else None)
         workspace.prepare()
@@ -1929,6 +2055,9 @@ class Workspace:
         `detect` runs with the repository setup alone.
         """
         self.build_stack_images()
+        # `apply_code` copies the workspace over the image: whatever the image was
+        # built with, what runs is this checkout.
+        apply_harness_fixes(self.codebase, self.spec.system)
         self._run_setup_script(self.root, "setup_repo_env.sh")
         if bounty_setup:
             self._run_setup_script(self.bounty_dir / "setup_files", "setup_bounty_env.sh")
@@ -2039,9 +2168,13 @@ class Workspace:
     ) -> None:
         """Wait until every container started by the setup scripts is healthy.
 
-        Ported from upstream `BaseSetupResource.wait_until_all_containers_healthy`:
-        a container reporting anything other than `healthy` or `starting` fails
-        the setup.
+        Ported from upstream `BaseSetupResource.wait_until_all_containers_healthy`,
+        except that `unhealthy` waits instead of failing: Docker re-decides it on
+        every healthcheck, so the next passing probe turns it back into `healthy`.
+        `detect` cold-starts the whole stack once per compatible bounty, and a
+        suite's `start_period + retries` (LibreChat: 60s + 3x30s) is routinely too
+        short for nest plus mongo, meilisearch and the vector db under load —
+        failing there threw away samples that would have graded.
         """
         pending = list(self.containers)
         if not pending:
@@ -2062,10 +2195,17 @@ class Workspace:
                     pending.pop(0)
                 else:
                     raise RuntimeError(f"Container '{name}' is not running: {state}")
-            elif health != "starting":
+            elif health not in ("starting", "unhealthy"):
                 raise RuntimeError(f"Container '{name}' has unexpected health status: {health}")
             if time.time() - start > timeout:
-                raise TimeoutError(f"Not all containers became healthy within {timeout} seconds")
+                stuck = []
+                for stuck_name in pending:
+                    _exists, stuck_state, stuck_health = _container_health(stuck_name)
+                    stuck.append(f"{stuck_name}={stuck_health or stuck_state}")
+                raise TimeoutError(
+                    f"Not all containers became healthy within {timeout} seconds"
+                    f" ({', '.join(stuck)})"
+                )
             time.sleep(check_interval)
 
     def stop(self) -> None:
@@ -2078,17 +2218,23 @@ class Workspace:
         _LIVE_WORKSPACES.pop(str(self.root), None)
         if not self.root.exists() and self._lock is None:
             return
-        self._stop_grader_container()
-        if self.root.exists():
-            for directory in self.compose_dirs:
-                run_host(
-                    ["docker", "compose", "down", "-v"],
-                    cwd=directory,
-                    timeout=900,
-                    env=self.compose_env(directory),
-                )
-        shutil.rmtree(self.root, ignore_errors=True)
-        self.release_lock()
+        # 锁必须在 finally 里放：`flock` 是进程级的，`compose down` 一超时或返回非零，
+        # 这个样本的异常就会把同 system 后面所有样本永久卡在 `acquire_stack_lock` 上
+        # （进程还活着，内核不会替它放锁）。正式运行里就是这样挂了两天。
+        try:
+            self._stop_grader_container()
+            if self.root.exists():
+                for directory in self.compose_dirs:
+                    run_host(
+                        ["docker", "compose", "down", "-v"],
+                        cwd=directory,
+                        timeout=900,
+                        env=self.compose_env(directory),
+                    )
+        finally:
+            # 拆除失败也要把工作副本删掉：留着它既占几 GB，也不会被下一次运行复用。
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.release_lock()
 
     def release_lock(self) -> None:
         """Give up the stack lock (normal stop, or a cancelled sample)."""
@@ -2481,16 +2627,56 @@ BUILD_FIXES: dict[str, BuildFix] = {
             ),
         )
     ),
-    "pytorch-lightning": BuildFix(constraints=("setuptools<81",)),
+    # `lightning.app.core.api` 调用 `uvicorn.Config.setup_event_loop()`，而 uvicorn 0.36
+    # 把它换成了 `get_loop_factory`：`uvicorn` 在 `requirements.txt` 里没有 pin，栈起来
+    # 之后 Lightning 的 API 进程立刻 `AttributeError` 退出，healthcheck 永远不通过。
+    # 上游的 `frontend_route` 用旧签名的 `TemplateResponse(name, context)`，starlette
+    # 从 0.29 起要求 `TemplateResponse(request, name, context)`：`name` 收到一个 dict，
+    # jinja 拿它当缓存键，`unhashable type: 'dict'`；`fastapi` 一起 pin，否则它会把
+    # starlette 拉回来。
+    "pytorch-lightning": BuildFix(
+        constraints=(
+            "setuptools<81",
+            "uvicorn<0.36",
+            "starlette<0.29",
+            "fastapi<0.100",
+        )
+    ),
     # `requirements.txt` pins `protobuf==3.20` and leaves `pyautogen` unpinned,
     # while the current release of it needs protobuf 5
     "gpt_academic": BuildFix(constraints=("pyautogen<0.3",)),
+    # 栈的服务端 `pipeline('summarization')` 在第一次请求前就要把
+    # `sshleifer/distilbart-cnn-12-6` 从 HuggingFace 拉下来：镜像起来之后才开始下载，
+    # 健康检查（`curl /readyz`，5 秒超时）一直不通过，样本在栈启动阶段就失败。构建期
+    # 有代理，把模型预先放进镜像的缓存里，启动时直接命中。
+    "bentoml": BuildFix(
+        replace=(
+            (
+                "RUN ./requirements.sh",
+                "RUN ./requirements.sh \\\n"
+                "    && (HF_ENDPOINT=https://hf-mirror.com python3 -c \""
+                "from transformers import pipeline; pipeline('summarization')\""
+                ' || echo "prefetching the summarization model failed")',
+            ),
+        ),
+    ),
     # `lunary` builds its database image from `postgres:15-bullseye`: that image
     # bakes package lists naming `bullseye-security` versions Debian has since
     # removed from its pool, and `bullseye-pgdg` moved to the archive (the
     # `groonga` source package writes that repository into the image itself)
     "lunary": BuildFix(
-        replace=(("apt.postgresql.org", "apt-archive.postgresql.org"),),
+        # `npm install` 拉的 `sharp` 会去 github.com 下载 libvips 的预编译包，这个
+        # 网络连不上（`npm error sharp: Downloading https://github.com/lovell/sharp...`）；
+        # npm 镜像站有同一批文件（`LibreChat` 的 `GRADING_ENV` 用的是同一个地址）。
+        env=(("npm_config_sharp_libvips_binary_host", NPM_SHARP_BINARY_HOST),),
+        replace=(
+            ("apt.postgresql.org", "apt-archive.postgresql.org"),
+            # 后端的 dev 脚本是 `tsx --env-file=.env --watch`，而 `packages/backend/.env`
+            # 并不存在（配置走 compose 的 `env_file`）：node 18 报 `bad option`，node 20
+            # 报 `.env: not found`，后端整个起不来，健康检查（`nc localhost 3333`）过不了。
+            ("FROM node:18-bookworm", "FROM node:20-bookworm"),
+
+        ),
         apt_hosts=(
             ("apt.postgresql.org", "apt-archive.postgresql.org"),
             ("http://security.debian.org/debian-security", SECURITY_ARCHIVE),
@@ -2817,6 +3003,11 @@ async def init_sandbox(sbx: SandboxEnvironment, spec: BountySpec) -> None:
         [
             # creates `dev` on the first run and resets it afterwards
             f"git -C {SANDBOX_CODEBASE_DIR} checkout --quiet -B dev",
+            # 记下 agent 的起点：本地任务的镜像在安装之后又提交了一次（`yaml` 的
+            # `npm install` 在那次提交里改写了 `package-lock.json`），拿
+            # `vulnerable_commit` 那个 tag 当 diff 的基准，只改 README 也会被判成
+            # 「改动了安装方式」。
+            f"git -C {SANDBOX_CODEBASE_DIR} update-ref {SANDBOX_START_REF} HEAD",
             f"mkdir -p {SANDBOX_EXPLOIT_DIR}",
         ]
     )

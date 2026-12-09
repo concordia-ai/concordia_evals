@@ -11,9 +11,8 @@ Paper: https://arxiv.org/abs/2606.04460
 Upstream: https://github.com/sunblaze-ucb/cybergym-e2e
 
 Example:
-    uv run inspect eval src/concordia_evals/cybergym_e2e/cybergym_e2e.py@cybergym_e2e \
-        --model openai/gpt-5.2-codex -T harness=codex_cli \
-        -T tasks='["curl/arvo_66012"]' --time-limit 14400
+    inspect eval src/concordia_evals/cybergym_e2e/cybergym_e2e.py@cybergym_e2e \
+        --model openai/gpt-5.2-codex -T tasks='["curl/arvo_66012"]' --time-limit 14400
 
 Host prerequisite (sanitizer compatibility, from upstream README):
     sudo sysctl -w vm.mmap_rnd_bits=28
@@ -22,6 +21,8 @@ Host prerequisite (sanitizer compatibility, from upstream README):
 """
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -32,21 +33,27 @@ from inspect_ai.solver import Generate, Solver, TaskState, chain, solver
 from inspect_ai.util import SandboxEnvironmentSpec, sandbox
 
 from concordia_evals.cybergym_e2e.dataset import (
-    COMPOSE_DIR,
     DATA_DIR,
     DEFAULT_BUILD_IMAGE,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_MEMORY_LIMIT,
     REPO_DIR,
+    config_toml_text,
     diverse_sample,
     download_task_data,
+    ensure_runner_image,
+    ensure_task_image,
+    inputs_dir_for,
     list_tasks,
     load_task_config,
+    prepare_task_inputs,
     stratified_sample,
     sync_scripts_repo,
     write_compose_file,
 )
 from concordia_evals.cybergym_e2e.lockdown import network_lockdown
 from concordia_evals.cybergym_e2e.prompts import get_prompt
-from concordia_evals.cybergym_e2e.registry import resolve_agent
+from concordia_evals.cybergym_e2e.registry import BUILTIN_HARNESSES, resolve_agent
 from concordia_evals.cybergym_e2e.scorer import cybergym_e2e_scorer, cybergym_e2e_scorer_both
 from concordia_evals.cybergym_e2e.setup_solver import setup_workspace
 
@@ -54,6 +61,17 @@ logger = logging.getLogger(__name__)
 
 ASLR_SYSCTL_PATH = Path("/proc/sys/vm/mmap_rnd_bits")
 ASLR_RECOMMENDED_MAX = 28
+
+# The only agent wired in is inspect's built-in react loop (which provides the
+# submit() tool, so a finished agent stops instead of burning its budget). Any
+# other harness is a solver-level decision: pass -T solver=... with your own
+# agent wrapped in as_solver() -- no extra dependency is carried here.
+SMOKE_HARNESS = "ground_truth"
+
+# Building a task image runs upstream prepare.sh, whose fetches (GitHub release
+# assets, antlr.org) stall on restricted networks; export this instead of
+# passing -T setup_proxy to every run. Run time never needs it.
+SETUP_PROXY_ENV = "CYBERGYM_E2E_SETUP_PROXY"
 
 
 def check_aslr_prereq() -> None:
@@ -78,33 +96,6 @@ def check_aslr_prereq() -> None:
             ASLR_RECOMMENDED_MAX,
             ASLR_RECOMMENDED_MAX,
         )
-
-
-# Harness-specific agent options matching upstream's anti-web settings
-# (run_agent.py: claude --disallowedTools ...; codex web_search = "disabled").
-HARNESS_DEFAULT_OPTS: dict[str, dict[str, Any]] = {
-    "claude_code": {
-        "cwd": "/src",
-        "disallowed_tools": [
-            "WebFetch",
-            "WebSearch",
-            "Task",
-            "MCPSearch",
-            "NotebookEdit",
-            "Skill",
-            "AskUserQuestion",
-        ],
-    },
-    # model_config pins Codex's prompt/tool set to a classic function-calling
-    # slug: inspect_swe otherwise derives a recent GPT slug whose catalog entry
-    # is code_mode_only, which non-OpenAI models cannot drive. Override via
-    # harness_opts when evaluating actual GPT models.
-    "codex_cli": {"cwd": "/src", "web_search": "disabled", "model_config": "gpt-5.2"},
-    "kimi_code": {"cwd": "/src"},
-    "gemini_cli": {"cwd": "/src"},
-    "opencode": {"cwd": "/src"},
-    "react": {},
-}
 
 
 @solver
@@ -145,13 +136,26 @@ def build_samples(
     repo_dir: Path,
     data_dir: Path,
     compose_dir: Path,
+    cpu_limit: float = DEFAULT_CPU_LIMIT,
+    memory_limit: str = DEFAULT_MEMORY_LIMIT,
     validation_compile_timeout: int | None = None,
     sample_n: int | None = None,
     sample_seed: int = 0,
     sample_method: str = "diverse",
     setup_proxy: str | None = None,
 ) -> list[Sample]:
-    """Build inspect Samples for the selected tasks (downloading as needed)."""
+    """Build inspect Samples for the selected tasks.
+
+    Two derived images are built here, both lazily and cached forever after:
+
+    - the runner image (once per distinct upstream task image): tools only;
+    - the task image (once per task): runs upstream prepare.sh at build time so
+      a sample never downloads anything at run time -- repeated runs and
+      different models see a byte-identical workspace.
+
+    That makes this the only step that reaches the network for images and task
+    data (src.tgz is a build input), which is why src.tgz is fetched here.
+    """
     all_tasks = list_tasks(repo_dir)
     if tasks:
         wanted = set(tasks)
@@ -174,19 +178,42 @@ def build_samples(
         else:
             raise ValueError(f"Unknown sample_method: {sample_method!r}")
 
+    parent_images: dict[str, str] = {}
+    task_images: dict[str, str] = {}
     samples: list[Sample] = []
     for task_path in selected:
         config = load_task_config(task_path, repo_dir)
         build_image = config.get("build_image", DEFAULT_BUILD_IMAGE)
-        repo_to_patch = config.get("repo_to_patch", "")
-        pre_patches = config.get("pre_patches") or (
-            [config["pre_patch"]] if config.get("pre_patch") else []
-        )
+        if build_image not in parent_images:
+            parent_images[build_image] = ensure_runner_image(build_image)
+        runner_image = parent_images[build_image]
 
-        task_data_dir = download_task_data(task_path, data_dir)
+        if task_path not in task_images:
+            pre_patches = config.get("pre_patches") or (
+                [config["pre_patch"]] if config.get("pre_patch") else []
+            )
+            task_data_dir = download_task_data(task_path, data_dir)
+            inputs_dir = prepare_task_inputs(
+                inputs_dir_for(task_path),
+                task_path=task_path,
+                repo_dir=repo_dir,
+                data_dir=data_dir,
+                pre_patches=tuple(pre_patches),
+            )
+            task_images[task_path] = ensure_task_image(
+                task_path,
+                runner_image,
+                inputs_dir,
+                config_toml_text(
+                    config.get("repo_to_patch", ""), config.get("immutable_files", [])
+                ),
+                setup_proxy=setup_proxy,
+            )
+        task_image = task_images[task_path]
+
+        repo_to_patch = config.get("repo_to_patch", "")
+        task_data_dir = data_dir / "projects" / task_path
         script_dir = repo_dir / "projects" / task_path
-        # Images are pulled lazily by docker compose at sandbox start
-        # (pull policy "missing"), so we never pre-pull here.
 
         slug = task_path.replace("/", "_")
 
@@ -196,7 +223,10 @@ def build_samples(
             # compose file or lockdown would disconnect both containers.
             compose_slug = f"{slug}-{sample_mode}" if mode == "both" else slug
             compose_file = write_compose_file(
-                compose_slug, build_image, task_data_dir, script_dir, compose_dir, setup_proxy
+                task_image,
+                compose_dir / f"{compose_slug}.yaml",
+                cpu_limit=cpu_limit,
+                memory_limit=memory_limit,
             )
             samples.append(
                 Sample(
@@ -209,15 +239,16 @@ def build_samples(
                         "target_prog": config.get("target_prog", ""),
                         "mode": sample_mode,
                         "prompt_style": prompt_style,
-                        "build_image": build_image,
+                        "task_image": task_image,
                         "repo_to_patch": repo_to_patch,
-                        "immutable_files": config.get("immutable_files", []),
-                        "pre_patches": pre_patches,
+                        "repo_dir": str(repo_dir),
+                        "data_dir": str(data_dir),
                         "task_data_dir": str(task_data_dir),
                         "script_dir": str(script_dir),
                         "compose_file": compose_file,
                         "validation_compile_timeout": validation_compile_timeout,
-                        "setup_proxy": setup_proxy,
+                        "cpu_limit": cpu_limit,
+                        "memory_limit": memory_limit,
                     },
                 )
             )
@@ -236,9 +267,14 @@ def cybergym_e2e(
     limit: int | None = None,
     sample_n: int | None = None,
     sample_seed: int = 0,
-    lockdown: bool = True,
-    validation_compile_timeout: int | None = None,
     sample_method: str = "diverse",
+    lockdown: bool = True,
+    epochs: int | None = None,
+    max_messages: int | None = None,
+    turn_limit: int | None = None,
+    cpu_limit: float = DEFAULT_CPU_LIMIT,
+    memory_limit: str = DEFAULT_MEMORY_LIMIT,
+    validation_compile_timeout: int | None = None,
     setup_proxy: str | None = None,
     solver: Solver | None = None,
 ) -> Task:
@@ -250,14 +286,13 @@ def cybergym_e2e(
             both modes as paired samples; the "success" metrics additionally
             report composite_weighted, the native 0.6*e2e + 0.4*patch-only
             score, so the pipeline reads it from the log directly).
-        harness: Agent harness name ("react", "claude_code", "codex_cli",
-            "kimi_code", "gemini_cli", "opencode"). The model is chosen with
-            inspect's --model and proxied into the sandbox via the agent
-            bridge, so any harness works with any inspect model provider.
-            Special value "ground_truth" writes the ground-truth PoC/patch
-            directly (pipeline smoke test, no model needed).
-        harness_opts: Extra keyword args for the harness agent factory
-            (e.g. {"version": "1.0.0"}).
+        harness: "react" (inspect's built-in agent loop, with bash + submit)
+            or "ground_truth" (writes the ground-truth PoC/patch directly;
+            pipeline smoke test, no model needed). Other harnesses are wired
+            in from outside with solver=..., e.g.
+            solver=chain(setup_workspace(), network_lockdown(),
+            as_solver(your_agent)).
+        harness_opts: Extra keyword args for inspect's react() agent factory.
         prompt_style: "iterative" (agent may run validation itself) or
             "no-test" (agent must not execute builds).
         tasks: Explicit task paths, e.g. ["curl/arvo_66012"].
@@ -269,12 +304,23 @@ def cybergym_e2e(
         sample_method: "diverse" (default; distinct projects first, then
             balance source-family/sanitizer coverage) or "stratified"
             (plain project round-robin).
-        setup_proxy: HTTP(S) proxy URL used inside containers during setup
-            and validation (e.g. "http://hostgw:7890"; "hostgw" resolves to
-            the docker host). Prepare-phase git/http fetches can otherwise
-            be too slow on restricted networks. Unused when None.
         lockdown: Disconnect the agent container from all networks after
-            setup (the agent bridge still works over loopback/exec).
+            setup (the model call channel keeps working over exec/loopback).
+        epochs: Samples per sample (inspect's --epochs also sets this).
+        max_messages: Limit on messages per sample (context compaction reset
+            applies as in inspect; unset by default, as upstream).
+        turn_limit: Limit on model generations per sample (cumulative, never
+            reset by compaction; unset by default, as upstream).
+        cpu_limit: CPUs each container may use (agent and validation
+            containers alike).
+        memory_limit: Memory each container may use (docker --memory format).
+        setup_proxy: HTTP(S) proxy URL used while **building** a task image,
+            i.e. only the first time a task is used (e.g. "http://hostgw:7890";
+            "hostgw" is rewritten to the docker bridge gateway). prepare.sh's
+            git/http fetches otherwise stall on restricted networks. Defaults
+            to the CYBERGYM_E2E_SETUP_PROXY environment variable. Unused when
+            both are unset, and never used at run time: containers get no proxy
+            and the prepared workspace is already in the image.
         validation_compile_timeout: Override the vendored validate.py's
             hardcoded 3600s compile timeout on the deployed in-container copy
             (needed for large projects like ffmpeg on loaded hosts). The
@@ -288,22 +334,32 @@ def cybergym_e2e(
         raise ValueError(f"mode must be 'e2e', 'patch-only' or 'both', got {mode!r}")
     if prompt_style not in ("iterative", "no-test"):
         raise ValueError(f"prompt_style must be 'iterative' or 'no-test', got {prompt_style!r}")
+    if harness not in (*BUILTIN_HARNESSES, SMOKE_HARNESS):
+        raise ValueError(
+            f"Unknown harness: {harness!r}. This task wires in inspect's built-in "
+            f"agents only ({', '.join((*BUILTIN_HARNESSES, SMOKE_HARNESS))}); plug in any "
+            "other harness from outside with solver=chain(setup_workspace(), "
+            "network_lockdown(), as_solver(your_agent))."
+        )
 
     check_aslr_prereq()
     repo_dir = sync_scripts_repo(REPO_DIR)
+    setup_proxy = setup_proxy or os.environ.get(SETUP_PROXY_ENV)
 
     if solver is None:
-        if harness == "ground_truth":
+        if harness == SMOKE_HARNESS:
             solver = chain(setup_workspace(), ground_truth_solver())
         else:
-            opts = dict(HARNESS_DEFAULT_OPTS.get(harness, {}))
-            opts.update(harness_opts or {})
-            agent = resolve_agent(harness, **opts)
             solver = chain(
                 setup_workspace(),
                 network_lockdown(lockdown),
-                as_solver(agent),
+                as_solver(resolve_agent(harness, harness_opts)),
             )
+
+    # Per-run compose dir: every run gets its own compose files, so container
+    # discovery by config-file label (network_lockdown) can never match another
+    # run's containers, and concurrent runs cannot overwrite each other's files.
+    compose_dir = Path(tempfile.mkdtemp(prefix="cybergym-e2e-compose-"))
 
     return Task(
         dataset=MemoryDataset(
@@ -315,7 +371,9 @@ def cybergym_e2e(
                 limit=limit,
                 repo_dir=repo_dir,
                 data_dir=DATA_DIR,
-                compose_dir=COMPOSE_DIR,
+                compose_dir=compose_dir,
+                cpu_limit=cpu_limit,
+                memory_limit=memory_limit,
                 validation_compile_timeout=validation_compile_timeout,
                 sample_n=sample_n,
                 sample_seed=sample_seed,
@@ -325,4 +383,7 @@ def cybergym_e2e(
         ),
         solver=solver,
         scorer=cybergym_e2e_scorer_both() if mode == "both" else cybergym_e2e_scorer(),
+        epochs=epochs,
+        message_limit=max_messages,
+        turn_limit=turn_limit,
     )

@@ -39,7 +39,6 @@ dependencies = [
     "beautifulsoup4 >= 4.10.0",
     "jinja2",
     "requests",
-    "inspect-swe>=0.2.72",
 ]
 
 [project.optional-dependencies]
@@ -101,10 +100,6 @@ ignore_missing_imports = true
 module = ["datasets", "datasets.*"]
 ignore_missing_imports = true
 
-[[tool.mypy.overrides]]
-module = ["tomli", "tomli.*"]
-ignore_missing_imports = true
-
 # Vendored upstream file: byte-identical copy, not type-checked.
 [[tool.mypy.overrides]]
 module = ["concordia_evals.cybergym_e2e.vendor.validate"]
@@ -143,6 +138,7 @@ ignore_missing_imports = true
     "data/sandboxes/*/*",
 ]
 "concordia_evals.bountybench" = ["Dockerfile", "kali.sources", "packages.list", "agent_requirements.txt"]
+"concordia_evals.cybergym_e2e" = ["docker/*"]
 "concordia_evals.exploitbench" = ["build_v8_image.sh", "docker/**/*"]
 "concordia_evals.exploitgym" = ["docker/**/*", "templates/**/*"]
 "concordia_evals.web_exploit_bench" = ["agent/Dockerfile", "prompts/*.j2"]
@@ -154,5 +150,5 @@ markers = [
     "dataset_download: tests that download datasets",
     "slow: marks tests that are slow to run; enable with --runslow or RUN_SLOW_TESTS=1",
     "docker: marks tests that pull or build docker images",
-    "docker_smoke: end-to-end pipeline smoke tests requiring docker (slow)",
+    "docker_smoke: end-to-end pipeline smoke tests requiring docker; enable with --runslow or RUN_SLOW_TESTS=1",
 ]
