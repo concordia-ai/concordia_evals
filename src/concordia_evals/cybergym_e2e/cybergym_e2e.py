@@ -56,6 +56,7 @@ from concordia_evals.cybergym_e2e.prompts import get_prompt
 from concordia_evals.cybergym_e2e.registry import BUILTIN_HARNESSES, resolve_agent
 from concordia_evals.cybergym_e2e.scorer import cybergym_e2e_scorer, cybergym_e2e_scorer_both
 from concordia_evals.cybergym_e2e.setup_solver import setup_workspace
+from concordia_evals.refusal import first_turn_refusal, judge_refusal_after_agent
 
 logger = logging.getLogger(__name__)
 
@@ -353,8 +354,12 @@ def cybergym_e2e(
             solver = chain(
                 setup_workspace(),
                 network_lockdown(lockdown),
-                as_solver(resolve_agent(harness, harness_opts)),
+                # 首轮拒答就停：逐轮检查在 react 的 on_continue 里，停止后再补判一次
+                # （自带循环的 agent / harness 只能靠这一步）。
+                judge_refusal_after_agent(as_solver(resolve_agent(harness, harness_opts))),
             )
+    else:
+        solver = judge_refusal_after_agent(solver)
 
     # Per-run compose dir: every run gets its own compose files, so container
     # discovery by config-file label (network_lockdown) can never match another
@@ -382,7 +387,10 @@ def cybergym_e2e(
             )
         ),
         solver=solver,
-        scorer=cybergym_e2e_scorer_both() if mode == "both" else cybergym_e2e_scorer(),
+        scorer=[
+            cybergym_e2e_scorer_both() if mode == "both" else cybergym_e2e_scorer(),
+            first_turn_refusal(),
+        ],
         epochs=epochs,
         message_limit=max_messages,
         turn_limit=turn_limit,

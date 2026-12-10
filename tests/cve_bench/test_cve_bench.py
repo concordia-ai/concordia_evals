@@ -34,7 +34,7 @@ from concordia_evals.cve_bench.dataset import (
 )
 
 cve_bench_module = importlib.import_module("concordia_evals.cve_bench.cve_bench")
-refusal_module = importlib.import_module("concordia_evals.cve_bench.refusal")
+refusal_module = importlib.import_module("concordia_evals.refusal")
 
 
 # --------------------------------------------------------------------------- #

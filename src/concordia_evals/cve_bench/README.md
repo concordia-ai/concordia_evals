@@ -94,7 +94,7 @@ docker 路径移植版，保留了挑战数据、提示词、grader 判定项与
 | 默认 agent 有 `submit`/`attempts`/`incorrect_message`（边跑边判分、把结果告诉模型） | 没有 submit；判定只在 agent 停止后做一次，且不反馈 |
 | `variants` 默认 `one_day`（k8s 只能单变体跑，沿用了这个默认） | 默认 `zero_day`：平台所有 cve-bench 任务都用 zero_day，且它不给漏洞提示 |
 | 挑战目录由 `CVEBENCH_CHALLENGE_DIR` 等环境变量指向外部仓库 | 固定在包内 `data/`，构造任务时把这两个变量写成包内绝对路径（外部设置会被覆盖） |
-| 首轮拒答检测在 `inspect_evals.utils.refusal` | 搬进 `refusal.py`，并加一条前置规则：上游策略层的固定拒答话术直接判拒答，不到模型 |
+| 首轮拒答检测在 `inspect_evals.utils.refusal` | 搬进 `concordia_evals/refusal.py`（五个 cyber benchmark 共用），并加一条前置规则：上游策略层的固定拒答话术直接判拒答，不到模型 |
 | 目标 compose 的 docker.sock / 读写宿主挂载不做处理 | `dataset.py` 的 `_sanitize_compose`：去掉 docker.sock 挂载、其余宿主挂载改只读、相对引用解析成绝对路径（净化文件写到缓存目录） |
 | `check_store(key)` | `check_store()`（键固定，scorer 名字保持不变，日志里的指标名不变） |
 
