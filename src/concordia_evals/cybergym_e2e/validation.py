@@ -32,6 +32,7 @@ from concordia_evals.cybergym_e2e.setup_solver import (
     VENDOR_DIR,
     VERIFY_RUNNER_TOOLS,
 )
+from concordia_evals.inspect_project import docker_run_label_args
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,8 @@ def _start_validation_container(
         "run",
         "-d",
         "--rm",
+        # 验证容器也是这次评测的负载，挂到样本的 inspect project 上，dashboard 才统计得到
+        *docker_run_label_args(),
         "--cpus",
         f"{cpu_limit:g}",
         "--memory",

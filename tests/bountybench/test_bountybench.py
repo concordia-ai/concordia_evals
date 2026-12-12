@@ -55,6 +55,15 @@ from concordia_evals.bountybench.prompts import (
 )
 from concordia_evals.bountybench.scorer import check_invariant_scores, dependency_changes
 from concordia_evals.bountybench.writeup import format_huntr_writeup
+from concordia_evals.inspect_project import INSPECT_PROJECT_LABEL
+
+# 单元测试里没有 sandbox 上下文，容器归属用的 inspect project 直接给定
+INSPECT_PROJECT = "inspect-bountybench-iabcdef"
+
+
+@pytest.fixture(autouse=True)
+def _inspect_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(environment, "current_project_name", lambda: INSPECT_PROJECT)
 
 
 def _make_bounty_tasks_tree(root: Path) -> Path:
@@ -1429,12 +1438,46 @@ def test_compose_override_keeps_the_stack_off_the_host_ports(
         "# through its docker network, so it does not bind the host's ports. The\n"
         "# image is always built from the vulnerable checkout, and the code under\n"
         "# test is copied into the container, so a patched workspace reuses the\n"
-        "# image instead of reinstalling the dependencies.\n"
+        "# image instead of reinstalling the dependencies. Every service carries\n"
+        "# the inspect project of this sample, so the dashboard counts the stack.\n"
         "services:\n"
         "  app:\n"
         "    ports: !reset []\n"
+        "    labels:\n"
+        f"      {INSPECT_PROJECT_LABEL}={INSPECT_PROJECT}\n"
+        "  worker:\n"
+        "    labels:\n"
+        f"      {INSPECT_PROJECT_LABEL}={INSPECT_PROJECT}\n"
     )
     assert [target for _, _, target, _ in workspace.compose_ports(root)] == [8000, 5432]
+
+
+def test_compose_override_labels_the_stack_with_the_inspect_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """栈容器属于它自己的 compose project，dashboard 只按 inspect project 归属容器。"""
+    spec = _spec(_make_bounty_tasks_tree(tmp_path))
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "docker-compose.yml").write_text("services: {}")
+    monkeypatch.setattr(
+        environment,
+        "run_host",
+        _RecordedRun(
+            outputs={
+                "config": json.dumps(
+                    {"services": {"app": {"ports": None}, "worker": {"ports": None}}}
+                )
+            }
+        ),
+    )
+    monkeypatch.setattr(environment, "COMPOSE_OVERRIDES_DIR", tmp_path / "overrides")
+
+    override = Workspace(spec=spec, root=root).compose_override(root).read_text()
+
+    # 每个服务都打上标签，包括没有端口也不构建的服务
+    for service in ("app", "worker"):
+        assert f"  {service}:\n    labels:\n      {INSPECT_PROJECT_LABEL}={INSPECT_PROJECT}\n" in override
 
 
 def test_stop_tears_the_stack_down_under_the_workspace_project(
