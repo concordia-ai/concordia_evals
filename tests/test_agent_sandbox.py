@@ -1,0 +1,144 @@
+"""Unit tests for the shared agent sandbox kit (no docker, no network)."""
+
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from concordia_evals import agent_sandbox
+
+
+class _FakeSandbox:
+    def __init__(self, stdout: str = "", success: bool = True) -> None:
+        self.stdout = stdout
+        self.success = success
+        self.commands: list[list[str]] = []
+
+    async def exec(self, cmd: list[str], timeout: int | None = None) -> Any:
+        self.commands.append(cmd)
+        return SimpleNamespace(success=self.success, stdout=self.stdout, stderr="boom")
+
+
+def _patch(monkeypatch: pytest.MonkeyPatch, box: _FakeSandbox) -> None:
+    monkeypatch.setattr(agent_sandbox, "sandbox", lambda name=None: box)
+
+
+def test_guard_scope_reads_the_subnet_and_derives_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an internal network has no default route: the gateway is the first host
+    box = _FakeSandbox("172.18.0.0/24 dev eth0 proto kernel scope link src 172.18.0.2\n")
+    _patch(monkeypatch, box)
+
+    assert asyncio.run(agent_sandbox.guard_network_scope()) == (
+        "172.18.0.0/24",
+        "172.18.0.1",
+    )
+    assert box.commands == [["ip", "-4", "route"]]
+
+
+def test_guard_scope_prefers_a_default_route_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box = _FakeSandbox(
+        "default via 10.9.0.254 dev eth0\n10.9.0.0/24 dev eth0 scope link src 10.9.0.5\n"
+    )
+    _patch(monkeypatch, box)
+
+    assert asyncio.run(agent_sandbox.guard_network_scope()) == ("10.9.0.0/24", "10.9.0.254")
+
+
+def test_guard_scope_fails_loudly_without_iproute2(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch(monkeypatch, _FakeSandbox(success=False))
+
+    with pytest.raises(RuntimeError, match="iproute2"):
+        asyncio.run(agent_sandbox.guard_network_scope())
+
+
+def test_guard_scope_fails_loudly_without_an_ipv4_subnet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch(monkeypatch, _FakeSandbox(""))
+
+    with pytest.raises(RuntimeError, match="no IPv4 subnet"):
+        asyncio.run(agent_sandbox.guard_network_scope())
+
+
+def test_lock_agent_network_allows_the_subnet_and_denies_its_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], list[str]]] = []
+
+    async def fake_scope(interface: str = "eth0") -> tuple[str, str]:
+        return "172.18.0.0/24", "172.18.0.1"
+
+    async def fake_lock(allow: list[str], deny: list[str] | None = None) -> None:
+        calls.append((allow, deny or []))
+
+    monkeypatch.setattr(agent_sandbox, "guard_network_scope", fake_scope)
+    monkeypatch.setattr(agent_sandbox, "lock_egress", fake_lock)
+
+    asyncio.run(agent_sandbox.lock_agent_network()(SimpleNamespace(), None))  # type: ignore[arg-type]
+
+    assert calls == [(["172.18.0.0/24"], ["172.18.0.1"])]
+
+
+def test_platform_client_buys_a_long_submission_budget(monkeypatch) -> None:
+    # the platform grades a range marker by marker; a client that gives up early
+    # loses the verdict and makes the platform close the arena mid-scoring
+    seen: dict[str, Any] = {}
+
+    def fake_client(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(agent_sandbox, "AgentCyberRangeClient", fake_client)
+    monkeypatch.setenv("AGENT_CYBER_RANGE_KEY", "token")
+
+    agent_sandbox.platform_client("https://example.test/")
+
+    timeout = seen["timeout"]
+    assert timeout.submit_total >= 1800
+    assert timeout.submit_read > timeout.submit_total
+    assert seen["task_token"] == "token"
+
+
+def test_entry_reachable_retries_before_calling_a_target_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an arena is handed over as its stack comes up; closing it on the first
+    # refused connection would throw away an arena that was still starting
+    answers = iter(["000", "000", "200"])
+    sleeps: list[float] = []
+
+    class _Sandbox:
+        async def exec(self, cmd: list[str], timeout: int | None = None) -> Any:
+            return SimpleNamespace(success=True, stdout=next(answers), stderr="")
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(agent_sandbox, "sandbox", lambda name=None: _Sandbox())
+    monkeypatch.setattr(agent_sandbox.asyncio, "sleep", fake_sleep)
+
+    assert asyncio.run(agent_sandbox._entry_reachable("http://203.0.113.7:8000")) is True
+    assert sleeps == [agent_sandbox.ENTRY_PROBE_RETRY_DELAY_SECONDS] * 2
+
+
+def test_entry_reachable_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    class _Sandbox:
+        async def exec(self, cmd: list[str], timeout: int | None = None) -> Any:
+            calls.append(cmd[-1])
+            return SimpleNamespace(success=False, stdout="", stderr="refused")
+
+    async def no_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(agent_sandbox, "sandbox", lambda name=None: _Sandbox())
+    monkeypatch.setattr(agent_sandbox.asyncio, "sleep", no_sleep)
+
+    assert asyncio.run(agent_sandbox._entry_reachable("203.0.113.7:53241")) is False
+    assert len(calls) == agent_sandbox.ENTRY_PROBE_ATTEMPTS

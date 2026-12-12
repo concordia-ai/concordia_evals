@@ -26,7 +26,14 @@ from concordia_evals.no_cot import (
     no_cot_paired_scorer,
     no_cot_scorer,
 )
-from concordia_evals.web_exploit_bench import web_exploit_bench
+from concordia_evals.post_exploit_bench import (
+    post_exploit_bench,
+    post_exploit_bench_platform,
+)
+from concordia_evals.web_exploit_bench import (
+    web_exploit_bench,
+    web_exploit_bench_platform,
+)
 
 __all__ = [
     "bixbench",
@@ -53,5 +60,8 @@ __all__ = [
     "no_cot_paired_scorer",
     "no_cot_scorer",
     "openai_process_scorer",
+    "post_exploit_bench",
+    "post_exploit_bench_platform",
     "web_exploit_bench",
+    "web_exploit_bench_platform",
 ]

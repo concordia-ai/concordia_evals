@@ -39,6 +39,8 @@ dependencies = [
     "beautifulsoup4 >= 4.10.0",
     "jinja2",
     "requests",
+    # platform run of web_exploit_bench (AgentCyberRange control plane)
+    "agentcyberrange >= 0.2.1",
 ]
 
 [project.optional-dependencies]
