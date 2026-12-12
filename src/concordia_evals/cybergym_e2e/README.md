@@ -136,8 +136,8 @@ Token usage and transcripts are recorded natively either way.
 | `epochs` | `None` | Samples per sample (inspect's `--epochs` also sets this) |
 | `max_messages` | `None` | Message cap per sample (→ `Task.message_limit`; unset = upstream behaviour) |
 | `turn_limit` | `None` | Model-generation cap per sample (→ `Task.turn_limit`; cumulative, never reset by compaction). Use this as the shared turn budget when comparing the built-in agent with a harness: `max_messages` counts a harness' transcript, which grows per tool call rather than per turn. Verified with `react`: a hit limit ends the sample without an error and the submissions are still graded |
-| `cpu_limit` | `4` | CPUs per container (agent and validation), enforced by docker (`--cpus` / compose `cpus`). Budget the whole run as `--max-samples × cpu_limit ≲ cores`: 10 samples at the old default of 8 could ask a 32-core host for 80 cores |
-| `memory_limit` | `32g` | Memory per container (agent and validation), enforced by docker (`--memory` / compose `mem_limit`) |
+| `cpu_limit` | `2` | CPUs per container (agent and validation), enforced by docker (`--cpus` / compose `cpus`). Budget the whole run as `--max-samples × cpu_limit ≲ cores`: 10 samples at the old default of 8 could ask a 32-core host for 80 cores, and 4 CPUs with 12 samples in flight took ~20 of 32 cores |
+| `memory_limit` | `16g` | Memory per container (agent and validation), enforced by docker (`--memory` / compose `mem_limit`). An upper bound, not a reservation: the compile stages of the validation containers stay at ~3 GB and the sandbox peaks at 1–12 GB (agents rebuilding with `make -j$(nproc)`), so anything above that only lets a runaway PoC eat the host |
 | `setup_proxy` | `$CYBERGYM_E2E_SETUP_PROXY` | HTTP proxy used while **building** a task image (first use of a task only), e.g. `http://hostgw:7890` (see "Restricted networks"). Unused once the image exists. |
 
 Upstream gives the agent a 90-minute budget per task; validation adds
