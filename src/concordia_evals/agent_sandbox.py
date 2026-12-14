@@ -15,6 +15,7 @@ where the agent cannot reach them.
 """
 
 import asyncio
+import fcntl
 import ipaddress
 import logging
 import os
@@ -69,30 +70,56 @@ ENTRY_PROBE_RETRY_DELAY_SECONDS = 10
 SUBMIT_TOTAL_TIMEOUT_SECONDS = 3600.0
 SUBMIT_READ_TIMEOUT_SECONDS = 3610.0
 
-# Arenas a run may hold at once. The platform has a handful of target nodes and
-# serves a fixed number of concurrent arenas per token (4 in 2026-12, two of them
-# free for us); an arena is held for a whole trial, so this limit is on trials,
-# not on requests. inspect's ``--max-connections`` follows the model and is
-# usually higher, so the samples queue here instead of asking for an arena the
-# platform would have to refuse. The SDK itself waits for capacity, but only by
-# retrying a refused request; this puts the queue in front of that.
+# Arenas a machine may hold at once. The platform has a handful of target nodes
+# and serves a fixed number of concurrent arenas per token (4 in 2026-12, two of
+# them free for us); an arena is held for a whole trial, so this limit is on
+# trials, not on requests. inspect's ``--max-connections`` follows the model and
+# is usually higher, so the samples queue here instead of asking for an arena the
+# platform would have to refuse.
+#
+# The quota belongs to the token, not to one Python process: a machine runs
+# several ``run_set`` processes that all reach the platform with it, and a
+# per-process semaphore would let each of them take the whole quota. The slots
+# are therefore one lock file each, under the cache dir, taken with ``flock`` —
+# a lock is held by an open file description, so it excludes the other processes
+# *and* the other tasks of this one, and the kernel releases it when the holder
+# dies. The SDK's own capacity wait stays as the second line of defence.
 DEFAULT_PLATFORM_CONCURRENCY = 2
+ARENA_SLOT_POLL_SECONDS = 5.0
 
 
-def arena_slots(limit: int) -> asyncio.Semaphore:
-    """The semaphore a run's samples queue on: one per solver instantiation."""
+def arena_slot_paths(limit: int) -> list[Path]:
+    """One lock file per slot, in a directory keyed by the limit."""
     if limit < 1:
         raise ValueError("platform_concurrency must be at least 1")
-    return asyncio.Semaphore(limit)
+    directory = CONCORDIA_EVALS_CACHE_PATH / "platform_arena_slots" / f"limit-{limit}"
+    directory.mkdir(parents=True, exist_ok=True)
+    return [directory / f"slot-{index}" for index in range(limit)]
 
 
 @asynccontextmanager
-async def hold_arena_slot(slots: asyncio.Semaphore, label: str) -> AsyncIterator[None]:
-    """Hold one arena slot for a whole trial: create, run, submit, release."""
-    if slots.locked():
-        logger.info(f"{label}: waiting for a free platform arena slot")
-    async with slots:
-        yield
+async def hold_arena_slot(limit: int, label: str) -> AsyncIterator[None]:
+    """Hold one of the machine's ``limit`` arena slots: create, run, submit, release."""
+    paths = arena_slot_paths(limit)
+    announced = False
+    while True:
+        for path in paths:
+            handle = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(handle)
+                continue
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                os.close(handle)
+            return
+        if not announced:
+            logger.info(f"{label}: waiting for a free platform arena slot")
+            announced = True
+        await asyncio.sleep(ARENA_SLOT_POLL_SECONDS)
 
 
 def platform_client(base_url: str) -> AgentCyberRangeClient:

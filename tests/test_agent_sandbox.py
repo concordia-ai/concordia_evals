@@ -1,6 +1,9 @@
 """Unit tests for the shared agent sandbox kit (no docker, no network)."""
 
 import asyncio
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -144,23 +147,26 @@ def test_entry_reachable_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
     assert len(calls) == agent_sandbox.ENTRY_PROBE_ATTEMPTS
 
 
-def test_arena_slots_queue_the_samples_a_run_cannot_serve_at_once() -> None:
+def test_arena_slots_queue_the_samples_a_run_cannot_serve_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # inspect's --max-connections follows the model and can be 20; the platform
     # serves far fewer arenas at a time, so the samples have to queue
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+    monkeypatch.setattr(agent_sandbox, "ARENA_SLOT_POLL_SECONDS", 0.01)
     in_flight = 0
     peak = 0
 
-    async def trial(slots: Any) -> None:
+    async def trial() -> None:
         nonlocal in_flight, peak
-        async with agent_sandbox.hold_arena_slot(slots, "pb-demo"):
+        async with agent_sandbox.hold_arena_slot(2, "pb-demo"):
             in_flight += 1
             peak = max(peak, in_flight)
             await asyncio.sleep(0.01)
             in_flight -= 1
 
     async def run() -> None:
-        slots = agent_sandbox.arena_slots(2)
-        await asyncio.gather(*(trial(slots) for _ in range(9)))
+        await asyncio.gather(*(trial() for _ in range(9)))
 
     asyncio.run(run())
 
@@ -169,7 +175,59 @@ def test_arena_slots_queue_the_samples_a_run_cannot_serve_at_once() -> None:
 
 def test_arena_slots_reject_a_limit_the_platform_cannot_serve() -> None:
     with pytest.raises(ValueError, match="platform_concurrency"):
-        agent_sandbox.arena_slots(0)
+        agent_sandbox.arena_slot_paths(0)
+
+
+def test_an_arena_slot_is_held_across_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a machine runs several run_set processes against the same platform token:
+    # the quota belongs to the token, so a slot taken here has to be refused to
+    # every other process on the machine
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+
+    def child_tries_to_take_the_slot() -> str:
+        return subprocess.run(
+            [sys.executable, "-c", _SLOT_CHILD, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=True,
+        ).stdout.strip()
+
+    async def hold_the_only_slot() -> str:
+        async with agent_sandbox.hold_arena_slot(1, "parent"):
+            return await asyncio.to_thread(child_tries_to_take_the_slot)
+
+    while_parent_holds = asyncio.run(hold_the_only_slot())
+    after_release = child_tries_to_take_the_slot()
+
+    assert while_parent_holds == "busy"
+    assert after_release == "acquired"
+
+
+_SLOT_CHILD = """
+import asyncio
+import sys
+from pathlib import Path
+
+import concordia_evals.agent_sandbox as sandbox
+
+sandbox.CONCORDIA_EVALS_CACHE_PATH = Path(sys.argv[1])
+sandbox.ARENA_SLOT_POLL_SECONDS = 0.05
+
+
+async def main() -> None:
+    try:
+        async with asyncio.timeout(1.0):
+            async with sandbox.hold_arena_slot(1, "child"):
+                print("acquired")
+    except TimeoutError:
+        print("busy")
+
+
+asyncio.run(main())
+"""
 
 
 def test_both_platform_tasks_take_a_platform_concurrency() -> None:
