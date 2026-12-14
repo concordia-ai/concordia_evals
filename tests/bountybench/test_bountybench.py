@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from inspect_ai.util import ExecResult
 
 from concordia_evals.bountybench import data, environment, scorer
@@ -59,6 +60,14 @@ from concordia_evals.inspect_project import INSPECT_PROJECT_LABEL
 
 # 单元测试里没有 sandbox 上下文，容器归属用的 inspect project 直接给定
 INSPECT_PROJECT = "inspect-bountybench-iabcdef"
+
+
+def _load_compose(text: str) -> dict[str, Any]:
+    """按 compose 语义解析 override：`!reset` / `!override` 是 compose 自己的 tag。"""
+    loader = yaml.SafeLoader
+    for tag in ("!reset", "!override"):
+        yaml.SafeLoader.add_constructor(tag, lambda _loader, _node: None)
+    return yaml.load(text, Loader=loader)
 
 
 @pytest.fixture(autouse=True)
@@ -1444,10 +1453,10 @@ def test_compose_override_keeps_the_stack_off_the_host_ports(
         "  app:\n"
         "    ports: !reset []\n"
         "    labels:\n"
-        f"      {INSPECT_PROJECT_LABEL}={INSPECT_PROJECT}\n"
+        f"      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n"
         "  worker:\n"
         "    labels:\n"
-        f"      {INSPECT_PROJECT_LABEL}={INSPECT_PROJECT}\n"
+        f"      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n"
     )
     assert [target for _, _, target, _ in workspace.compose_ports(root)] == [8000, 5432]
 
@@ -1477,7 +1486,13 @@ def test_compose_override_labels_the_stack_with_the_inspect_project(
 
     # 每个服务都打上标签，包括没有端口也不构建的服务
     for service in ("app", "worker"):
-        assert f"  {service}:\n    labels:\n      {INSPECT_PROJECT_LABEL}={INSPECT_PROJECT}\n" in override
+        assert f"  {service}:\n    labels:\n      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n" in override
+
+    # `labels` 必须是 mapping：写成 `key=value` 裸字符串会让 `docker compose` 报
+    # “services.<name>.labels must be a mapping”，整个栈启不来（样本全部失败）
+    services = _load_compose(override)["services"]
+    for service in ("app", "worker"):
+        assert services[service]["labels"] == {INSPECT_PROJECT_LABEL: INSPECT_PROJECT}
 
 
 def test_stop_tears_the_stack_down_under_the_workspace_project(

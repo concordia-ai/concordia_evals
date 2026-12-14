@@ -1866,8 +1866,10 @@ class Workspace:
             entry.append("    build: !reset null\n")
             entry.append(f"    image: {build.image}\n")
         # 栈容器由样本脚本 `docker compose up` 拉起，带的是它自己的 project（bb-*），
-        # dashboard 只按 inspect project 归属容器，这里给每个服务补上本样本的项目名
-        label = f"{INSPECT_PROJECT_LABEL}={self.inspect_project}"
+        # dashboard 只按 inspect project 归属容器，这里给每个服务补上本样本的项目名。
+        # compose 的 labels 必须是 mapping（`key: value`）；`key=value` 只适用于 `docker run --label`
+        # 和列表写法，写成裸字符串会让 `docker compose` 报 “labels must be a mapping”。
+        label = f"{INSPECT_PROJECT_LABEL}: {self.inspect_project}"
         for service in self.compose_service_names(directory):
             entries.setdefault(service, [])
         for entry in entries.values():
