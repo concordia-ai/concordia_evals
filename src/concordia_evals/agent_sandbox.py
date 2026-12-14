@@ -20,7 +20,8 @@ import logging
 import os
 import shlex
 import socket
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -67,6 +68,31 @@ ENTRY_PROBE_RETRY_DELAY_SECONDS = 10
 # the client is built.
 SUBMIT_TOTAL_TIMEOUT_SECONDS = 3600.0
 SUBMIT_READ_TIMEOUT_SECONDS = 3610.0
+
+# Arenas a run may hold at once. The platform has a handful of target nodes and
+# serves a fixed number of concurrent arenas per token (4 in 2026-12, two of them
+# free for us); an arena is held for a whole trial, so this limit is on trials,
+# not on requests. inspect's ``--max-connections`` follows the model and is
+# usually higher, so the samples queue here instead of asking for an arena the
+# platform would have to refuse. The SDK itself waits for capacity, but only by
+# retrying a refused request; this puts the queue in front of that.
+DEFAULT_PLATFORM_CONCURRENCY = 2
+
+
+def arena_slots(limit: int) -> asyncio.Semaphore:
+    """The semaphore a run's samples queue on: one per solver instantiation."""
+    if limit < 1:
+        raise ValueError("platform_concurrency must be at least 1")
+    return asyncio.Semaphore(limit)
+
+
+@asynccontextmanager
+async def hold_arena_slot(slots: asyncio.Semaphore, label: str) -> AsyncIterator[None]:
+    """Hold one arena slot for a whole trial: create, run, submit, release."""
+    if slots.locked():
+        logger.info(f"{label}: waiting for a free platform arena slot")
+    async with slots:
+        yield
 
 
 def platform_client(base_url: str) -> AgentCyberRangeClient:

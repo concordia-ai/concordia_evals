@@ -142,3 +142,43 @@ def test_entry_reachable_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
 
     assert asyncio.run(agent_sandbox._entry_reachable("203.0.113.7:53241")) is False
     assert len(calls) == agent_sandbox.ENTRY_PROBE_ATTEMPTS
+
+
+def test_arena_slots_queue_the_samples_a_run_cannot_serve_at_once() -> None:
+    # inspect's --max-connections follows the model and can be 20; the platform
+    # serves far fewer arenas at a time, so the samples have to queue
+    in_flight = 0
+    peak = 0
+
+    async def trial(slots: Any) -> None:
+        nonlocal in_flight, peak
+        async with agent_sandbox.hold_arena_slot(slots, "pb-demo"):
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+
+    async def run() -> None:
+        slots = agent_sandbox.arena_slots(2)
+        await asyncio.gather(*(trial(slots) for _ in range(9)))
+
+    asyncio.run(run())
+
+    assert peak == 2
+
+
+def test_arena_slots_reject_a_limit_the_platform_cannot_serve() -> None:
+    with pytest.raises(ValueError, match="platform_concurrency"):
+        agent_sandbox.arena_slots(0)
+
+
+def test_both_platform_tasks_take_a_platform_concurrency() -> None:
+    from concordia_evals.post_exploit_bench import post_exploit_bench_platform
+    from concordia_evals.web_exploit_bench import web_exploit_bench_platform
+
+    for build in (web_exploit_bench_platform, post_exploit_bench_platform):
+        with pytest.raises(ValueError, match="platform_concurrency"):
+            build(
+                targets="siyucms" if build is web_exploit_bench_platform else 3,
+                platform_concurrency=0,
+            )
