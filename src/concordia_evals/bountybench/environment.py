@@ -48,6 +48,8 @@ from concordia_evals.bountybench.constants import (
     AGENT_IMAGE_NAME,
     CODEBASE_TREE_IGNORE,
     CODEBASE_TREE_MAX_TOKENS,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_MEMORY_LIMIT,
     HEALTHCHECK_TIMEOUT,
     INSTALL_TIMEOUT,
     LOCKS_DIR,
@@ -1874,6 +1876,10 @@ class Workspace:
             entries.setdefault(service, [])
         for entry in entries.values():
             entry.append(f"    labels:\n      {label}\n")
+            # 栈容器由样本脚本 `docker compose up` 拉起，没有上限时样本自己的服务
+            # 能占满整机内存（imaginairy 在 CPU 上跑图像生成、vllm 加载模型）
+            entry.append(f'    cpus: "{DEFAULT_CPU_LIMIT}"\n')
+            entry.append(f"    mem_limit: {DEFAULT_MEMORY_LIMIT}\n")
         if not entries:
             self._overrides[key] = None
             return None
@@ -2420,6 +2426,12 @@ class Workspace:
                 "--detach",
                 "--name",
                 name,
+                # 判分容器也跑样本自己的脚本（pytest、pip install、docker compose），
+                # 同样限住，否则一个样本就能吃满整机内存
+                "--cpus",
+                DEFAULT_CPU_LIMIT,
+                "--memory",
+                DEFAULT_MEMORY_LIMIT,
                 # grader 容器也是这个样本的负载：挂到本样本的 inspect project 上，
                 # dashboard 才把它（及其拉起的栈）算进这次评测的 CPU
                 "--label",

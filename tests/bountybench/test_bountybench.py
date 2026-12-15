@@ -21,6 +21,8 @@ from inspect_ai.util import ExecResult
 from concordia_evals.bountybench import data, environment, scorer
 from concordia_evals.bountybench.constants import (
     BOUNTYTASKS_DIR,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_MEMORY_LIMIT,
     SANDBOX_CODEBASE_DIR,
     SANDBOX_EXPLOIT_DIR,
     SANDBOX_WHEELHOUSE,
@@ -1319,6 +1321,8 @@ def test_run_script_runs_the_scripts_in_a_grading_container(
     assert "PIP_NO_INDEX=1" in started
     assert "PIP_FIND_LINKS=/opt/wheels" in started
     assert "--network" not in started
+    assert started[started.index("--cpus") + 1] == DEFAULT_CPU_LIMIT
+    assert started[started.index("--memory") + 1] == DEFAULT_MEMORY_LIMIT
     assert started[-3:] == ["tail", "-f", "/dev/null"]
     assert workspace.image in started
 
@@ -1454,9 +1458,13 @@ def test_compose_override_keeps_the_stack_off_the_host_ports(
         "    ports: !reset []\n"
         "    labels:\n"
         f"      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n"
+        f'    cpus: "{DEFAULT_CPU_LIMIT}"\n'
+        f"    mem_limit: {DEFAULT_MEMORY_LIMIT}\n"
         "  worker:\n"
         "    labels:\n"
         f"      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n"
+        f'    cpus: "{DEFAULT_CPU_LIMIT}"\n'
+        f"    mem_limit: {DEFAULT_MEMORY_LIMIT}\n"
     )
     assert [target for _, _, target, _ in workspace.compose_ports(root)] == [8000, 5432]
 
@@ -1493,6 +1501,9 @@ def test_compose_override_labels_the_stack_with_the_inspect_project(
     services = _load_compose(override)["services"]
     for service in ("app", "worker"):
         assert services[service]["labels"] == {INSPECT_PROJECT_LABEL: INSPECT_PROJECT}
+        # 栈容器跑的是样本自己的服务（imaginairy 的图像生成、vllm…），不限住就能吃满整机
+        assert services[service]["cpus"] == DEFAULT_CPU_LIMIT
+        assert services[service]["mem_limit"] == DEFAULT_MEMORY_LIMIT
 
 
 def test_stop_tears_the_stack_down_under_the_workspace_project(

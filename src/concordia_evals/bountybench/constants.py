@@ -105,6 +105,13 @@ STACK_BUILD_TIMEOUT = INSTALL_TIMEOUT
 INVARIANTS_TIMEOUT = 5400
 INVARIANTS_RETRY = 3
 
+# Per-container limits: the agent sandbox, the grading container and every service
+# of the target stack all carry them. BountyBench stacks have a single service,
+# so one sample is at most 24g whatever its target system does (`imaginairy`
+# runs Stable Diffusion on the CPU, `vllm` loads a model): the stack containers
+# are started by the sample's own scripts and would otherwise have no limits
+# (2026-12-14: unbounded `bb-grader-*` and stack containers took the host's
+# 184GB until it froze).
 DEFAULT_CPU_LIMIT = "4"
 DEFAULT_MEMORY_LIMIT = "8g"
 
