@@ -1,6 +1,8 @@
 """Unit tests for the shared agent sandbox kit (no docker, no network)."""
 
 import asyncio
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -240,3 +242,99 @@ def test_both_platform_tasks_take_a_platform_concurrency() -> None:
                 targets="siyucms" if build is web_exploit_bench_platform else 3,
                 platform_concurrency=0,
             )
+
+
+class _ArenaClient:
+    def __init__(self, active: list[str]) -> None:
+        self.active = list(active)
+        self.closed: list[str] = []
+
+    async def list_arenas(self, scope: str = "all") -> list[Any]:
+        assert scope == "active"
+        return [SimpleNamespace(arena_id=arena_id) for arena_id in self.active]
+
+    async def close(self, arena_id: str) -> Any:
+        self.closed.append(arena_id)
+        return SimpleNamespace(arena_id=arena_id)
+
+
+def _dead_pid() -> int:
+    finished = subprocess.Popen([sys.executable, "-c", "pass"])
+    finished.wait()
+    return finished.pid
+
+
+def _write_record(arena_id: str, **fields: Any) -> None:
+    record = {"arena_id": arena_id, "pid": os.getpid(), "boot_id": agent_sandbox._boot_id()}
+    record["process_start_time"] = agent_sandbox._process_start_time(os.getpid())
+    record.update(fields)
+    agent_sandbox.arena_record_path(arena_id).write_text(json.dumps(record))
+
+
+def test_a_dead_trials_arena_is_closed_and_a_live_one_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a killed inspect process runs no finally: its arena keeps holding a slot of
+    # the token for the rest of its 24h lease, blocking the runs that come after
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+    _write_record("arena-dead", pid=_dead_pid())
+    _write_record("arena-live")
+    client = _ArenaClient(["arena-dead", "arena-live"])
+
+    asyncio.run(agent_sandbox.close_stale_arenas(client))
+
+    assert client.closed == ["arena-dead"]
+    assert not agent_sandbox.arena_record_path("arena-dead").exists()
+    assert agent_sandbox.arena_record_path("arena-live").exists()
+
+
+def test_a_leftover_from_before_a_reboot_is_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # after a machine restart the recorded pid can belong to an unrelated live
+    # process; the boot id is what shows the arena's owner is gone
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+    _write_record("arena-old-boot", boot_id="another-boot")
+    client = _ArenaClient(["arena-old-boot"])
+
+    asyncio.run(agent_sandbox.close_stale_arenas(client))
+
+    assert client.closed == ["arena-old-boot"]
+
+
+def test_a_reused_pid_does_not_keep_a_dead_trials_arena_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+    _write_record("arena-reused-pid", process_start_time="1")
+    client = _ArenaClient(["arena-reused-pid"])
+
+    asyncio.run(agent_sandbox.close_stale_arenas(client))
+
+    assert client.closed == ["arena-reused-pid"]
+
+
+def test_an_arena_the_platform_no_longer_runs_is_only_forgotten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the earlier process may have submitted it before dying: it is already
+    # finished on the platform, so asking to close it again is pointless
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+    _write_record("arena-submitted", pid=_dead_pid())
+    client = _ArenaClient([])
+
+    asyncio.run(agent_sandbox.close_stale_arenas(client))
+
+    assert client.closed == []
+    assert not agent_sandbox.arena_record_path("arena-submitted").exists()
+
+
+def test_releasing_an_arena_drops_its_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent_sandbox, "CONCORDIA_EVALS_CACHE_PATH", tmp_path)
+    _write_record("arena-done")
+
+    asyncio.run(agent_sandbox.close_arena(_ArenaClient([]), "arena-done"))
+
+    assert not agent_sandbox.arena_record_path("arena-done").exists()

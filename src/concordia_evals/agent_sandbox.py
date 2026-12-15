@@ -17,6 +17,7 @@ where the agent cannot reach them.
 import asyncio
 import fcntl
 import ipaddress
+import json
 import logging
 import os
 import shlex
@@ -87,6 +88,16 @@ SUBMIT_READ_TIMEOUT_SECONDS = 3610.0
 DEFAULT_PLATFORM_CONCURRENCY = 2
 ARENA_SLOT_POLL_SECONDS = 5.0
 
+# One file per arena this machine created, so an arena whose owner died without
+# releasing it can be found again. A trial normally closes or submits its arena
+# in a ``finally``; a killed inspect process (SIGKILL, a machine going down) runs
+# no ``finally``, and the arena then holds one of the token's concurrent slots
+# until its 24h lease runs out — blocking every run of that token in the
+# meantime. Each record carries who owns the arena (pid plus the process's start
+# time, which pins down a reused pid, and the boot id, which survives a reboot),
+# so a cleanup can tell a dead owner's arena from one a live trial is using.
+ARENA_RECORD_DIRNAME = "platform_arenas"
+
 
 def arena_slot_paths(limit: int) -> list[Path]:
     """One lock file per slot, in a directory keyed by the limit."""
@@ -120,6 +131,101 @@ async def hold_arena_slot(limit: int, label: str) -> AsyncIterator[None]:
             logger.info(f"{label}: waiting for a free platform arena slot")
             announced = True
         await asyncio.sleep(ARENA_SLOT_POLL_SECONDS)
+
+
+def _arena_record_dir() -> Path:
+    directory = CONCORDIA_EVALS_CACHE_PATH / ARENA_RECORD_DIRNAME
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def arena_record_path(arena_id: str) -> Path:
+    return _arena_record_dir() / f"{arena_id}.json"
+
+
+def _boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _process_start_time(pid: int) -> str | None:
+    """Field 22 of ``/proc/<pid>/stat``, or None when the process is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # the comm field is parenthesised and may contain spaces: split after the
+    # last ')' rather than on the first space
+    return stat.rsplit(")", 1)[1].split()[19]
+
+
+def record_arena(arena_id: str) -> None:
+    """Remember which process owns this arena, so it can be cleaned up if it dies."""
+    pid = os.getpid()
+    record = {
+        "arena_id": arena_id,
+        "pid": pid,
+        "boot_id": _boot_id(),
+        "process_start_time": _process_start_time(pid),
+    }
+    arena_record_path(arena_id).write_text(json.dumps(record))
+
+
+def forget_arena(arena_id: str) -> None:
+    arena_record_path(arena_id).unlink(missing_ok=True)
+
+
+async def close_arena(client: AgentCyberRangeClient, arena_id: str) -> None:
+    """Release an arena and drop the record of it."""
+    await client.close(arena_id)
+    forget_arena(arena_id)
+
+
+def _record_is_live(record: dict[str, object]) -> bool:
+    if record.get("boot_id") != _boot_id():
+        # the machine rebooted since: every process of that boot is gone
+        return False
+    pid = int(str(record["pid"]))
+    start_time = _process_start_time(pid)
+    if start_time is None:
+        # the pid is not in /proc. Only report the owner dead when the whole
+        # /proc entry is missing; with hidepid the entry stays but its files are
+        # unreadable, and an unreadable owner must not be closed.
+        return Path(f"/proc/{pid}").exists()
+    return start_time == record.get("process_start_time")
+
+
+async def close_stale_arenas(client: AgentCyberRangeClient) -> None:
+    """Close the arenas this machine left behind when a trial's process died.
+
+    Only arenas recorded on this machine, whose owning process is gone and which
+    the platform still counts as active are closed; a live trial's arena (on this
+    machine or anywhere else) is never touched.
+    """
+    directory = _arena_record_dir()
+    stale: list[tuple[Path, str]] = []
+    for path in sorted(directory.glob("*.json")):
+        record = json.loads(path.read_text())
+        if not _record_is_live(record):
+            stale.append((path, str(record["arena_id"])))
+    if not stale:
+        return
+    # one cleanup at a time: samples start together and would otherwise all ask
+    # to close the same arenas
+    lock_handle = os.open(directory / ".sweep", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        active = {arena.arena_id for arena in await client.list_arenas(scope="active")}
+        for path, arena_id in stale:
+            if arena_id in active:
+                await client.close(arena_id)
+                logger.warning(f"closed arena {arena_id} left behind by a dead process")
+            path.unlink(missing_ok=True)
+    finally:
+        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+        os.close(lock_handle)
 
 
 def platform_client(base_url: str) -> AgentCyberRangeClient:
@@ -260,13 +366,14 @@ async def create_reachable_arena(
                 unreachable = [url]
                 break
         if not unreachable:
+            record_arena(arena.arena_id)
             return arena
         logger.warning(
             f"{challenge_id}: entry urls unreachable from the agent sandbox "
             f"{unreachable} (arena {arena.arena_id}, attempt {attempt}/{attempts}); "
             "closing it and creating another arena"
         )
-        await client.close(arena.arena_id)
+        await close_arena(client, arena.arena_id)
         if attempt < attempts:
             # immediately re-creating tends to hand back the node just released;
             # other samples are competing for the same few nodes
