@@ -42,6 +42,15 @@ AGENT_SANDBOX_NAME = "agent"
 # live there, in a container the agent's processes cannot touch.
 GUARD_SANDBOX_NAME = "netguard"
 
+# Per-container caps for the agent and its guard. The image is the Kali toolbox
+# of these benchmarks and what runs inside is the agent's own harness and
+# payloads (compiles, browsers, scanners), so the pair is capped like the local
+# benchmarks' agent containers instead of being the one unbounded thing on the
+# host. The guard only holds iptables rules; it shares the same caps because it
+# runs the same image.
+AGENT_CPU_LIMIT = 2.0
+AGENT_MEMORY_LIMIT = "4g"
+
 # Env vars holding the Task Token, in lookup order: the name the token is stored
 # under in this project, then the name the SDK documents.
 TOKEN_ENV_VARS = ("AGENT_CYBER_RANGE_KEY", "AGENTCYBERRANGE_TASK_TOKEN")
@@ -277,6 +286,8 @@ def agent_compose_file(image: str, context_dir: Path, workspace: str, name: str)
         '    command: ["sleep", "infinity"]\n'
         "    init: true\n"
         '    restart: "no"\n'
+        f'    cpus: "{AGENT_CPU_LIMIT}"\n'
+        f"    mem_limit: {AGENT_MEMORY_LIMIT}\n"
         f"  {GUARD_SANDBOX_NAME}:\n"
         f"    image: {image}\n"
         "    working_dir: /tmp\n"
@@ -284,6 +295,8 @@ def agent_compose_file(image: str, context_dir: Path, workspace: str, name: str)
         '    command: ["sleep", "infinity"]\n'
         "    init: true\n"
         '    restart: "no"\n'
+        f'    cpus: "{AGENT_CPU_LIMIT}"\n'
+        f"    mem_limit: {AGENT_MEMORY_LIMIT}\n"
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.is_file() or path.read_text() != compose:
