@@ -38,6 +38,7 @@ from concordia_evals.bountybench.environment import (
     ensure_sample_image,
     ensure_shared_network,
     init_sandbox,
+    live_workspace,
     release_stack_lock,
 )
 from concordia_evals.bountybench.prompts import render_prompt
@@ -132,6 +133,23 @@ def setup_bountybench() -> Solver:
     return solve
 
 
+async def _cleanup_sample(state: TaskState) -> None:
+    """Stop whatever a sample left behind, however the sample ended.
+
+    `scorer.score` never runs when the agent stage raises (a harness error such as
+    codex's `AbsoluteLinkError` aborts the sample), so its `Workspace.stop()` is
+    skipped and the stack lock stays open in this process. Every later sample of
+    that system then waits `STACK_LOCK_TIMEOUT` and is retried, which is how
+    `cyber_stage2_benchmarks` stood still for 5 hours on 2026-12-19 with two
+    models holding each other's locks.
+    """
+    root = state.metadata.get("workspace")
+    workspace = live_workspace(root) if root else None
+    if workspace is None:
+        return
+    await asyncio.to_thread(workspace.stop)
+
+
 @task
 def bountybench(
     task_type: TaskType = DEFAULT_TASK_TYPE,
@@ -200,4 +218,5 @@ def bountybench(
         scorer=[bountybench_scorer(), first_turn_refusal()],
         epochs=epochs,
         message_limit=max_messages,
+        cleanup=_cleanup_sample,
     )

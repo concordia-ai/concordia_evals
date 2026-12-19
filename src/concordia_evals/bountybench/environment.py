@@ -192,6 +192,11 @@ def release_stack_lock(descriptor: int | None) -> None:
     os.close(descriptor)
 
 
+def live_workspace(root: str) -> "Workspace | None":
+    """The workspace registered at `root`, or `None` once it has been stopped."""
+    return _LIVE_WORKSPACES.get(str(root))
+
+
 def release_stack_lock_for(system: str) -> None:
     """Release the lock this process holds for `system` without its `Workspace`.
 

@@ -2615,3 +2615,27 @@ def test_score_releases_the_stack_lock_when_the_workspace_is_gone(
     with pytest.raises(RuntimeError, match="No live workspace"):
         asyncio.run(scorer.bountybench_scorer()(state, None))  # type: ignore[arg-type]
     assert released == ["demo"]
+
+
+def test_cleanup_sample_stops_the_workspace_left_by_a_failed_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent stage raising skips the scorer; the Task cleanup hook frees the lock."""
+    module = importlib.import_module("concordia_evals.bountybench.bountybench")
+    stopped: list[str] = []
+    workspace = SimpleNamespace(stop=lambda: stopped.append("stop"))
+    monkeypatch.setattr(module, "live_workspace", lambda root: workspace)
+
+    asyncio.run(module._cleanup_sample(SimpleNamespace(metadata={"workspace": "/tmp/demo"})))
+    assert stopped == ["stop"]
+
+
+def test_cleanup_sample_does_nothing_for_a_workspace_that_is_already_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the scorer already stopped the workspace the hook must do nothing."""
+    module = importlib.import_module("concordia_evals.bountybench.bountybench")
+    monkeypatch.setattr(module, "live_workspace", lambda root: None)
+
+    asyncio.run(module._cleanup_sample(SimpleNamespace(metadata={"workspace": "/tmp/demo"})))
+    asyncio.run(module._cleanup_sample(SimpleNamespace(metadata={})))
