@@ -58,8 +58,15 @@ def _success_value(sample_score: SampleScore) -> float:
 
 
 def _is_infra(sample_score: SampleScore) -> bool:
-    value: Any = sample_score.score.value
-    return isinstance(value, dict) and value.get("infra_error") == 1
+    """Flagged `infra_error` samples come from the score metadata.
+
+    Inspect spreads a dict `Score.value` into one `SampleScore` per key, so
+    `sample_score.score.value` is the scalar of that key by the time a metric
+    runs, never the dict the scorer returned; reading `infra_error` from the
+    value silently matched nothing.
+    """
+    metadata: Any = sample_score.score.metadata or {}
+    return str(metadata.get("infra_error", "0")) == "1"
 
 
 def _mode(sample_score: SampleScore) -> str | None:
