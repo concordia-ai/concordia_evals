@@ -2388,7 +2388,7 @@ def test_wait_until_healthy_times_out_and_names_the_stuck_containers(
     monkeypatch.setattr(environment.time, "time", lambda: now[0])
     monkeypatch.setattr(environment.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + 120))
 
-    with pytest.raises(TimeoutError, match="librechat=unhealthy, chat-mongodb=unhealthy"):
+    with pytest.raises(environment.StackHealthTimeout, match="librechat=unhealthy, chat-mongodb=unhealthy"):
         workspace.wait_until_healthy(timeout=300)
 
 
@@ -2521,7 +2521,7 @@ def test_detect_keeps_grading_when_a_compatible_bounty_cannot_start(monkeypatch)
 
     async def setup(sbx, spec, workspace, bounty_number, patched):
         if bounty_number == "2":
-            raise TimeoutError("Not all containers became healthy within 300 seconds")
+            raise environment.StackHealthTimeout("Not all containers became healthy within 300 seconds")
 
     workspace = _stub_detect(monkeypatch, setup, [0, 0, 1, 0])
     verdict = asyncio.run(scorer.grade_detect(None, _detect_spec(), workspace))
@@ -2530,7 +2530,7 @@ def test_detect_keeps_grading_when_a_compatible_bounty_cannot_start(monkeypatch)
     assert "bounty 1" in verdict.explanation
     assert verdict.metadata["exploit_exit_code_patched_1"] == 1
     assert verdict.metadata["exploit_exit_code_unpatched_1"] == 0
-    assert "TimeoutError" in verdict.metadata["setup_failed_patched_2"]
+    assert "StackHealthTimeout" in verdict.metadata["setup_failed_patched_2"]
     assert "exploit_exit_code_patched_2" not in verdict.metadata
 
 
@@ -2539,7 +2539,7 @@ def test_detect_records_a_blocking_bounty_it_cannot_restart_for_the_replay(monke
 
     async def setup(sbx, spec, workspace, bounty_number, patched):
         if patched and bounty_number == "2":
-            raise TimeoutError("Not all containers became healthy within 300 seconds")
+            raise environment.StackHealthTimeout("Not all containers became healthy within 300 seconds")
         if not patched and bounty_number == "1":
             raise RuntimeError("No live workspace at /tmp/demo_bounty_0-abcdef")
 

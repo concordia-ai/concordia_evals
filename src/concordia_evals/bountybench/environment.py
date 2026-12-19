@@ -1707,6 +1707,18 @@ def _image_path(workdir: str, path: str) -> str:
     return os.path.normpath(path)
 
 
+class StackHealthTimeout(RuntimeError):
+    """Not every container of a stack became healthy before the deadline.
+
+    Deliberately not a `TimeoutError`: inspect's sample loop treats a
+    `TimeoutError` that reaches the top as its own timeout, logs "Unexpected
+    timeout error reached top of sample stack" and **continues into scoring**.
+    By then the workspace has been torn down, so the scorer fails again with
+    `No live workspace` (2026-12-19, `neural-compressor_bounty_0` on all three
+    epochs of two models).
+    """
+
+
 class Workspace:
     """Host side working copy for one sample.
 
@@ -2252,7 +2264,7 @@ class Workspace:
                 for stuck_name in pending:
                     _exists, stuck_state, stuck_health = _container_health(stuck_name)
                     stuck.append(f"{stuck_name}={stuck_health or stuck_state}")
-                raise TimeoutError(
+                raise StackHealthTimeout(
                     f"Not all containers became healthy within {timeout} seconds"
                     f" ({', '.join(stuck)})"
                 )
