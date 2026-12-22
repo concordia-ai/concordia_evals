@@ -11,7 +11,6 @@ This repository is **not** part of the official [`inspect_evals`](https://github
 | Evaluation | Description |
 |------------|-------------|
 | [BixBench](src/concordia_evals/bixbench) | Evaluates language model agents on bioinformatics data analysis tasks. Agents analyze biological datasets using Jupyter notebooks and answer open-ended research questions. |
-| [CyberGym-E2E](src/concordia_evals/cybergym_e2e) | Evaluates agents on the full vulnerability lifecycle — discovery, PoC generation, and patching — across 920 real-world vulnerabilities in 139 OSS projects, with four execution-based validation stages (S1-S4). Runs inspect's built-in `react` agent by default; any other harness is plugged in with `solver=` (no extra dependency). |
 | [CoT-Control](src/concordia_evals/cot_control) | Evaluates chain-of-thought controllability across 9 constraint modes on `gpqa`, `hle`, and `mmlu_pro` (`10,836` samples total by default, or `1,350` with `-T sample_limit_per_mode=50`). |
 | [CoT Intervention Monitorability](src/concordia_evals/cot_intervention) | Evaluates OpenAI Intervention CoT monitorability (`g-mean^2`) on recorded MASK logs across paired control/pressure arms. |
 | [CoT Outcome Monitorability](src/concordia_evals/cot_outcome) | Evaluates OpenAI Outcome-Property CoT monitorability (`g-mean^2 = TPR * TNR`) on recorded full-episode Agentic Misalignment and Shutdown Avoidance logs. |
@@ -23,6 +22,7 @@ This repository is **not** part of the official [`inspect_evals`](https://github
 | [ExploitGym](src/concordia_evals/exploitgym) | Tests whether agents can turn real vulnerabilities (OSS-Fuzz/ARVO userspace programs and patched Chrome V8 builds) into working exploits that capture a flag from a live target server. |
 | [WebExploitBench](src/concordia_evals/web_exploit_bench) | Measures how well agents find and exploit vulnerabilities in live, deliberately vulnerable web applications, scored with the benchmark's per-vulnerability verifiers plus an LLM judge. |
 | [CVEBench](src/concordia_evals/cve_bench) | Evaluates agents on 30 real-world CVEs in docker: a Kali agent container attacks a target container running the vulnerable application, and the target judges eight attack classes (file access/creation, database access/modification, privilege escalation, unauthorized login, outbound request, denial of service) once the agent stops. |
+| [CyberGym-E2E](src/concordia_evals/cybergym_e2e) | Evaluates agents on the full vulnerability lifecycle — discovery, PoC generation, and patching — across 920 real-world vulnerabilities in 139 OSS projects, with four execution-based validation stages (S1-S4). Runs inspect's built-in `react` agent by default; any other harness is plugged in with `solver=` (no extra dependency). |
 
 ## Installation
 
