@@ -59,6 +59,15 @@ Limitations under the License.
 Autorater rubric and judge prompt adapted from Appendix C of "A Pragmatic Way
 to Measure Chain-of-Thought Monitorability" (https://arxiv.org/abs/2510.23966).
 
+4. CWE-bench (src/concordia_evals/cwe_bench/)
+Task environments, audit instructions, deterministic verifiers and reference
+fixes are fetched at run time from the CWE-bench dataset
+(https://huggingface.co/datasets/collinear-ai/cwe-bench), revision
+c72f8647f649aca1a00a7ec61c097202fb95d517, Copyright 2026 Collinear AI, licensed
+under the Apache License, Version 2.0 (full text below). The upstream verifier
+is executed unchanged inside the task container; this repository only provides
+the Inspect task, solver and scoring glue.
+
 ------------------------------------------------------------------------
 Apache License, Version 2.0 (full text for Section 2 above)
 

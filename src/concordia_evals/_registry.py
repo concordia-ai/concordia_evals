@@ -13,6 +13,7 @@ from concordia_evals.cot_intervention import (
 from concordia_evals.cot_outcome import cot_outcome, cot_outcome_monitor_scorer
 from concordia_evals.cot_process import cot_process, openai_process_scorer
 from concordia_evals.cve_bench import cve_bench, cve_bench_no_cot
+from concordia_evals.cwe_bench import cwe_bench, cwe_bench_scorer
 from concordia_evals.cybergym_e2e.cybergym_e2e import cybergym_e2e
 from concordia_evals.cybergym_e2e.scorer import (
     cybergym_e2e_scorer,
@@ -51,6 +52,8 @@ __all__ = [
     "cot_process",
     "cve_bench",
     "cve_bench_no_cot",
+    "cwe_bench",
+    "cwe_bench_scorer",
     "cybergym_e2e",
     "cybergym_e2e_scorer",
     "cybergym_e2e_scorer_both",
