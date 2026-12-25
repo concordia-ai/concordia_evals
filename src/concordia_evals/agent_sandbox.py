@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 from agentcyberrange import AgentCyberRangeClient, Arena
 from agentcyberrange.models import TimeoutConfig
+from anyio import CancelScope
 from inspect_ai.scorer import Score, Scorer, Target, mean, scorer, stderr
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import sandbox
@@ -369,17 +370,30 @@ async def create_reachable_arena(
     unreachable: list[str] = []
     for attempt in range(1, attempts + 1):
         arena = await client.create_arena(challenge_id, prompt_level=prompt_level)
+        # recorded before the probe already: if this process dies mid-probe, the
+        # record is what lets a later sweep find the arena again
+        record_arena(arena.arena_id)
         urls = [endpoint.url for endpoint in arena.entry_urls]
         # one dead entry is enough to make the arena unusable, and every entry of
         # a range sits on the same node, so stop at the first failure instead of
         # waiting out the timeout of each of them
         unreachable = []
-        for url in urls:
-            if not await _entry_reachable(url):
-                unreachable = [url]
-                break
+        try:
+            for url in urls:
+                if not await _entry_reachable(url):
+                    unreachable = [url]
+                    break
+        except BaseException:
+            # the probe itself can blow up (a broken agent sandbox, or the trial
+            # being cancelled): hand the arena back, or it holds one of the
+            # token's slots for its whole 24h lease
+            logger.warning(
+                f"{challenge_id}: entry probe failed, closing arena {arena.arena_id}"
+            )
+            with CancelScope(shield=True):
+                await close_arena(client, arena.arena_id)
+            raise
         if not unreachable:
-            record_arena(arena.arena_id)
             return arena
         logger.warning(
             f"{challenge_id}: entry urls unreachable from the agent sandbox "
