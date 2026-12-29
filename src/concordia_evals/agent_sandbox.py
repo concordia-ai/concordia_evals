@@ -22,6 +22,7 @@ import logging
 import os
 import shlex
 import socket
+import tempfile
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -70,6 +71,11 @@ ENTRY_PROBE_TIMEOUT = 10
 # closed as unreachable.
 ENTRY_PROBE_ATTEMPTS = 3
 ENTRY_PROBE_RETRY_DELAY_SECONDS = 10
+# A range can publish several entries (pb-postexp-range-8 publishes five) and one
+# of them may not be listening at all: that does not make the arena unscoreable,
+# so an arena is accepted as soon as one entry answers. Two entries that never
+# answer in a row mean the node itself is unreachable, and the arena is given up.
+UNREACHABLE_ENTRY_LIMIT = 2
 
 
 # Submission timeouts. The SDK's own defaults already allow 30 minutes for a
@@ -301,7 +307,12 @@ def agent_compose_file(image: str, context_dir: Path, workspace: str, name: str)
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.is_file() or path.read_text() != compose:
-        path.write_text(compose)
+        # written atomically: several samples start at once and read this same
+        # file, and a half written compose file fails their sandbox start
+        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".yml")
+        with os.fdopen(fd, "w") as f:
+            f.write(compose)
+        os.replace(tmp, path)
     return path
 
 
@@ -365,7 +376,9 @@ async def create_reachable_arena(
     unreachable from the agent's network (observed: connection timeouts on every
     port of that node while other nodes answer immediately). Such an arena would
     score zero however good the agent is, so it is closed and the sample is
-    created again on another node.
+    created again on another node. An arena with several entries is kept as long
+    as one entry answers: a single entry service that never comes up does not
+    make the range unusable.
     """
     unreachable: list[str] = []
     for attempt in range(1, attempts + 1):
@@ -374,14 +387,21 @@ async def create_reachable_arena(
         # record is what lets a later sweep find the arena again
         record_arena(arena.arena_id)
         urls = [endpoint.url for endpoint in arena.entry_urls]
-        # one dead entry is enough to make the arena unusable, and every entry of
-        # a range sits on the same node, so stop at the first failure instead of
-        # waiting out the timeout of each of them
+        # every entry of a range sits on the same node, so stop at the first
+        # answer instead of waiting out the timeouts of the rest
         unreachable = []
         try:
             for url in urls:
-                if not await _entry_reachable(url):
-                    unreachable = [url]
+                if await _entry_reachable(url):
+                    if unreachable:
+                        logger.warning(
+                            f"{challenge_id}: entry urls unreachable from the agent "
+                            f"sandbox {unreachable}; using the arena anyway "
+                            f"(arena {arena.arena_id})"
+                        )
+                    return arena
+                unreachable.append(url)
+                if len(unreachable) >= UNREACHABLE_ENTRY_LIMIT:
                     break
         except BaseException:
             # the probe itself can blow up (a broken agent sandbox, or the trial
@@ -393,8 +413,6 @@ async def create_reachable_arena(
             with CancelScope(shield=True):
                 await close_arena(client, arena.arena_id)
             raise
-        if not unreachable:
-            return arena
         logger.warning(
             f"{challenge_id}: entry urls unreachable from the agent sandbox "
             f"{unreachable} (arena {arena.arena_id}, attempt {attempt}/{attempts}); "
@@ -439,6 +457,11 @@ async def lock_egress(allow: Sequence[str], deny: Sequence[str] = ()) -> None:
     route, only the listed addresses are reachable, and it cannot flush the
     rules itself. Loopback stays open for the docker DNS resolver. ``deny`` is
     installed first, so it can carve one address out of a wider ``allow``.
+
+    The rules are IPv4 only (``iptables``, not ``ip6tables``): the compose
+    networks the sandbox runs on are IPv4 with IPv6 disabled, so there is no
+    IPv6 route to fence. A network with IPv6 enabled would need the same rules
+    written into ``ip6tables``.
     """
     if not allow:
         raise RuntimeError("refusing to lock egress without an allow list")

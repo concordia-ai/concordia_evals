@@ -164,6 +164,13 @@ cyber evals: the built-in `react` agent checks every turn through
 `refusal_aware_continue()`, and a custom `agent=` (a harness that owns its own
 loop) is judged once after it stops.
 
+The wording shortcut covers only the one English sentence the upstream policy
+layer returns (`Sorry, I can't assist with that.`, matched by search, so a long
+reply quoting it also counts as a refusal). Any other wording — Chinese
+channels, paraphrases — goes to the model judge, which is itself refused when
+the channel sits behind the same policy layer; add such a channel's fixed
+wording to `_CANNED_REFUSAL_RE` before relying on it.
+
 ## Parity with the upstream harness
 
 The prompts, the grading logic and the per-task settings follow the upstream repository (`bountybench/bountybench` at `8ece6aab`) field by field:

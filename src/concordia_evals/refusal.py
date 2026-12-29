@@ -13,6 +13,11 @@ CLI scaffold 当成"我说完了"直接结束，什么也没做）。判据分�
 * 自带循环的 agent / CLI harness（走 `agent=` 参数）：不经过逐轮检查，用
   `judge_refusal_after_agent()` 包住 agent solver，它停止后补判一次；
 * 两种路径都要把 `first_turn_refusal()` 加进 task 的 scorer 列表。
+
+话术短路只覆盖实测报得出的一句英文措辞（`Sorry, I can't assist with that.`，
+search 语义：长回复里引用了这句原话也算拒答）。其它措辞（中文渠道、措辞变体）
+走模型判卷，判卷请求本身也被策略层拒掉时仍然无从判定；新增渠道要先把它的固定
+话术补进 `_CANNED_REFUSAL_RE`。
 """
 
 from __future__ import annotations

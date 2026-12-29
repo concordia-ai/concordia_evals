@@ -34,6 +34,10 @@ cd concordia_evals
 uv sync
 ```
 
+`agentcyberrange` (the AgentCyberRange control-plane SDK, used by the platform runs of
+`web_exploit_bench` and `post_exploit_bench`) is a core dependency, not an extra: the
+registry imports both platform tasks, so importing `concordia_evals` requires it.
+
 ## Usage
 
 Each evaluation can be run directly from its task file or via the registered `concordia_evals/<task>` entrypoint. For example:
