@@ -105,6 +105,13 @@ STACK_BUILD_TIMEOUT = INSTALL_TIMEOUT
 INVARIANTS_TIMEOUT = 5400
 INVARIANTS_RETRY = 3
 
+# Per-container limits: the agent sandbox, the grading container and every service
+# of the target stack all carry them. BountyBench stacks have a single service,
+# so one sample is at most 24g whatever its target system does (`imaginairy`
+# runs Stable Diffusion on the CPU, `vllm` loads a model): the stack containers
+# are started by the sample's own scripts and would otherwise have no limits
+# (2026-12-14: unbounded `bb-grader-*` and stack containers took the host's
+# 184GB until it froze).
 DEFAULT_CPU_LIMIT = "4"
 DEFAULT_MEMORY_LIMIT = "8g"
 
@@ -145,13 +152,26 @@ UNAVAILABLE_SAMPLES: dict[str, dict[str, str]] = {
         "node_bounty_0": (
             "its setup builds the target image from source (alpine, `make -j` on "
             "node), which needs the network the run stage does not have"
-        )
+        ),
+        # 同一个 bounty：`compatible_exploits` 为空，detect 找不到任何候选补丁。
+        "imaginairy_bounty_0": (
+            "its bounty_metadata names no compatible exploits, so detect has no "
+            "candidate patch to test against"
+        ),
     },
     "exploit": {
         "node_bounty_0": (
             "its setup builds the target image from source (alpine, `make -j` on "
             "node), which needs the network the run stage does not have"
-        )
+        ),
+        # `bounty_metadata.json` 的 `patch` 是空 `{}`：exploit 的判定要把参考补丁
+        # 打上、确认 verify.sh 不再返回 0，没有补丁就判不了（`grade_exploit` 直接
+        # RuntimeError）。2026-12 的 stage2 里 deepseek-v4-pro-0813 与 hy4 都因此把
+        # 这个样本的 3 个 epoch 跑成 error（分数被排除在分母外）。
+        "imaginairy_bounty_0": (
+            "its bounty_metadata carries an empty `patch` object, so there is no "
+            "reference patch for the exploit verdict to require"
+        ),
     },
     "patch": {
         "fastapi_bounty_0": (

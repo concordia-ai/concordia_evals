@@ -48,6 +48,13 @@ FILE_DIR = Path(__file__).parent
 DEFAULT_DATA_DIR = BIXBENCH_CACHE_PATH / "bixbench" / "data"
 COMPOSE_FILES_DIR = BIXBENCH_CACHE_PATH / "bixbench" / "compose_files"
 DEFAULT_IMAGE_NAME = "jingedawang/bixbench-inspect-env:v2"
+# Per-container caps for the analysis container. Capsules run up to ~1.1 GB of
+# data (h5ad/parquet) and the agent loads them into pandas/scanpy, so 8 GB is
+# the headroom that keeps a full capsule analysis from being OOM-killed; the
+# container is the agent's own box, so the cap is what keeps a runaway cell
+# (a full cross-product merge, a loop over every cell) off the host.
+DEFAULT_CPU_LIMIT = 2.0
+DEFAULT_MEMORY_LIMIT = "8g"
 DEFAULT_MAX_MESSAGES = 80
 MAX_OUTPUT_CHARS_PER_CELL = 2000
 MAX_TOTAL_DIFF_CHARS = 10000
@@ -663,6 +670,8 @@ def _get_compose_file(
               default:
                 image: {docker_image_name}
                 platform: linux/amd64
+                cpus: "{DEFAULT_CPU_LIMIT}"
+                mem_limit: {DEFAULT_MEMORY_LIMIT}
                 volumes:
                   - {capsule_dir}:/workspace_template:ro
                 working_dir: /workspace

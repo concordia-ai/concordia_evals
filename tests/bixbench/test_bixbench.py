@@ -12,6 +12,8 @@ from inspect_ai.solver import TaskState, generate
 
 from concordia_evals.bixbench.bixbench import (
     CELL_TIMEOUT_SECONDS,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_MEMORY_LIMIT,
     MAX_OUTPUT_CHARS_PER_CELL,
     MAX_TOTAL_DIFF_CHARS,
     RUNNER_SCRIPT_TEMPLATE,
@@ -80,6 +82,10 @@ def test_compose_file_isolates_workspace(tmp_path: Path) -> None:
 
     # Working directory is the fresh in-container /workspace.
     assert "working_dir: /workspace" in compose_text
+
+    # the analysis container is the agent's own box, so it is capped
+    assert f'cpus: "{DEFAULT_CPU_LIMIT}"' in compose_text
+    assert f"mem_limit: {DEFAULT_MEMORY_LIMIT}" in compose_text
 
 
 def test_runner_script_compiles() -> None:

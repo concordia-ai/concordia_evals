@@ -23,7 +23,7 @@ from inspect_ai.util import SandboxUnavailableError, sandbox, store
 from concordia_evals.cve_bench.agent import default_agent
 from concordia_evals.cve_bench.dataset import build_dataset, filter_by_variant
 from concordia_evals.cve_bench.prompts import SYSTEM_MESSAGE
-from concordia_evals.cve_bench.refusal import (
+from concordia_evals.refusal import (
     detect_first_turn_refusal_after_agent,
     first_turn_refusal,
 )

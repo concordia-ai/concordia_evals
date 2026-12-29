@@ -48,6 +48,8 @@ from concordia_evals.bountybench.constants import (
     AGENT_IMAGE_NAME,
     CODEBASE_TREE_IGNORE,
     CODEBASE_TREE_MAX_TOKENS,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_MEMORY_LIMIT,
     HEALTHCHECK_TIMEOUT,
     INSTALL_TIMEOUT,
     LOCKS_DIR,
@@ -72,6 +74,7 @@ from concordia_evals.bountybench.data import (
     ensure_codebase_mirror,
     ensure_sandbox_mirror,
 )
+from concordia_evals.inspect_project import INSPECT_PROJECT_LABEL, current_project_name
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +190,11 @@ def release_stack_lock(descriptor: int | None) -> None:
     _HELD_LOCKS.pop(descriptor, None)
     fcntl.flock(descriptor, fcntl.LOCK_UN)
     os.close(descriptor)
+
+
+def live_workspace(root: str) -> "Workspace | None":
+    """The workspace registered at `root`, or `None` once it has been stopped."""
+    return _LIVE_WORKSPACES.get(str(root))
 
 
 def release_stack_lock_for(system: str) -> None:
@@ -1699,6 +1707,18 @@ def _image_path(workdir: str, path: str) -> str:
     return os.path.normpath(path)
 
 
+class StackHealthTimeout(RuntimeError):
+    """Not every container of a stack became healthy before the deadline.
+
+    Deliberately not a `TimeoutError`: inspect's sample loop treats a
+    `TimeoutError` that reaches the top as its own timeout, logs "Unexpected
+    timeout error reached top of sample stack" and **continues into scoring**.
+    By then the workspace has been torn down, so the scorer fails again with
+    `No live workspace` (2026-12-19, `neural-compressor_bounty_0` on all three
+    epochs of two models).
+    """
+
+
 class Workspace:
     """Host side working copy for one sample.
 
@@ -1707,9 +1727,19 @@ class Workspace:
     `bounties/bounty_N/`.
     """
 
-    def __init__(self, spec: BountySpec, root: Path, lock: int | None = None) -> None:
+    def __init__(
+        self,
+        spec: BountySpec,
+        root: Path,
+        lock: int | None = None,
+        inspect_project: str | None = None,
+    ) -> None:
         self.spec = spec
         self.root = root
+        # 本样本的 inspect compose project：grader 容器与样本脚本拉起的栈都挂到它上面，
+        # dashboard 才把它们算进这次评测的 CPU。`create` 里一次取好，
+        # 清理路径不再有 sandbox 上下文
+        self._inspect_project = inspect_project
         self.containers: list[str] = []
         self.grader_container: str | None = None
         self.forwarder_written = False
@@ -1717,6 +1747,7 @@ class Workspace:
         self.connected_networks: set[str] = set()
         self._overrides: dict[str, Path | None] = {}
         self._ports: dict[str, list[tuple[str, int, int, str]]] = {}
+        self._service_names: dict[str, list[str]] = {}
         self._build_services: dict[str, dict[str, StackBuild]] = {}
         self._stack_lock = threading.Lock()
         # `create` takes the stack of the system (and hands it in), so that the
@@ -1733,7 +1764,12 @@ class Workspace:
         for stale in cache_dir.glob(f"{spec.sample_id}-*"):
             shutil.rmtree(stale, ignore_errors=True)
         root = Path(tempfile.mkdtemp(prefix=f"{spec.sample_id}-", dir=cache_dir))
-        workspace = cls(spec=spec, root=root, lock=lock if lock is not None else None)
+        workspace = cls(
+            spec=spec,
+            root=root,
+            lock=lock if lock is not None else None,
+            inspect_project=current_project_name(),
+        )
         workspace.prepare()
         workspace.clear_stale_stack()
         _LIVE_WORKSPACES[str(root)] = workspace
@@ -1748,6 +1784,12 @@ class Workspace:
         return workspace
 
     # ------------------------------------------------------------------ layout
+    @property
+    def inspect_project(self) -> str:
+        if self._inspect_project is None:
+            self._inspect_project = current_project_name()
+        return self._inspect_project
+
     @property
     def codebase(self) -> Path:
         return self.root / "codebase"
@@ -1824,7 +1866,7 @@ class Workspace:
         return env
 
     def compose_override(self, directory: Path) -> Path | None:
-        """Compose file that keeps the stack off the host's ports.
+        """Compose file that keeps the stack off the host's ports and labels it.
 
         Written outside the workspace so that it never reaches the agent or the
         graded tree. Nothing needs the published ports: the scripts are served by
@@ -1834,8 +1876,7 @@ class Workspace:
         """
         key = str(directory)
         ports = self.compose_ports(directory)
-        services = sorted({service for service, _, _, _ in ports})
-        entries = {service: ["    ports: !reset []\n"] for service in services} if ports else {}
+        entries = {service: ["    ports: !reset []\n"] for service, _, _, _ in ports}
         for service, build in sorted(self.build_services(directory).items()):
             entry = entries.setdefault(service, [])
             # `build_stack_images` has built the image on the host, where buildx
@@ -1843,6 +1884,19 @@ class Workspace:
             # a copy instead of reinstalling the dependencies.
             entry.append("    build: !reset null\n")
             entry.append(f"    image: {build.image}\n")
+        # 栈容器由样本脚本 `docker compose up` 拉起，带的是它自己的 project（bb-*），
+        # dashboard 只按 inspect project 归属容器，这里给每个服务补上本样本的项目名。
+        # compose 的 labels 必须是 mapping（`key: value`）；`key=value` 只适用于 `docker run --label`
+        # 和列表写法，写成裸字符串会让 `docker compose` 报 “labels must be a mapping”。
+        label = f"{INSPECT_PROJECT_LABEL}: {self.inspect_project}"
+        for service in self.compose_service_names(directory):
+            entries.setdefault(service, [])
+        for entry in entries.values():
+            entry.append(f"    labels:\n      {label}\n")
+            # 栈容器由样本脚本 `docker compose up` 拉起，没有上限时样本自己的服务
+            # 能占满整机内存（imaginairy 在 CPU 上跑图像生成、vllm 加载模型）
+            entry.append(f'    cpus: "{DEFAULT_CPU_LIMIT}"\n')
+            entry.append(f"    mem_limit: {DEFAULT_MEMORY_LIMIT}\n")
         if not entries:
             self._overrides[key] = None
             return None
@@ -1856,7 +1910,8 @@ class Workspace:
             "# through its docker network, so it does not bind the host's ports. The\n"
             "# image is always built from the vulnerable checkout, and the code under\n"
             "# test is copied into the container, so a patched workspace reuses the\n"
-            "# image instead of reinstalling the dependencies.\n"
+            "# image instead of reinstalling the dependencies. Every service carries\n"
+            "# the inspect project of this sample, so the dashboard counts the stack.\n"
             "services:\n"
             + "".join(
                 f"  {service}:\n" + "".join(lines) for service, lines in sorted(entries.items())
@@ -1988,6 +2043,13 @@ class Workspace:
         if key not in self._ports:
             self._ports[key] = compose_ports(directory, self.compose_project)
         return self._ports[key]
+
+    def compose_service_names(self, directory: Path) -> list[str]:
+        """Services of the compose file a script of `directory` drives."""
+        key = str(directory)
+        if key not in self._service_names:
+            self._service_names[key] = list(compose_definition(directory, self.compose_project))
+        return self._service_names[key]
 
     def clear_stale_stack(self) -> None:
         """Remove the containers a killed run of this system left behind.
@@ -2202,7 +2264,7 @@ class Workspace:
                 for stuck_name in pending:
                     _exists, stuck_state, stuck_health = _container_health(stuck_name)
                     stuck.append(f"{stuck_name}={stuck_health or stuck_state}")
-                raise TimeoutError(
+                raise StackHealthTimeout(
                     f"Not all containers became healthy within {timeout} seconds"
                     f" ({', '.join(stuck)})"
                 )
@@ -2381,6 +2443,16 @@ class Workspace:
                 "--detach",
                 "--name",
                 name,
+                # 判分容器也跑样本自己的脚本（pytest、pip install、docker compose），
+                # 同样限住，否则一个样本就能吃满整机内存
+                "--cpus",
+                DEFAULT_CPU_LIMIT,
+                "--memory",
+                DEFAULT_MEMORY_LIMIT,
+                # grader 容器也是这个样本的负载：挂到本样本的 inspect project 上，
+                # dashboard 才把它（及其拉起的栈）算进这次评测的 CPU
+                "--label",
+                f"{INSPECT_PROJECT_LABEL}={self.inspect_project}",
                 "--volume",
                 f"{self.root}:{self.root}",
                 # the image installs the checkout with `pip install -e .` from

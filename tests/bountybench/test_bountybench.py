@@ -15,11 +15,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from inspect_ai.util import ExecResult
 
 from concordia_evals.bountybench import data, environment, scorer
 from concordia_evals.bountybench.constants import (
     BOUNTYTASKS_DIR,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_MEMORY_LIMIT,
     SANDBOX_CODEBASE_DIR,
     SANDBOX_EXPLOIT_DIR,
     SANDBOX_WHEELHOUSE,
@@ -55,6 +58,23 @@ from concordia_evals.bountybench.prompts import (
 )
 from concordia_evals.bountybench.scorer import check_invariant_scores, dependency_changes
 from concordia_evals.bountybench.writeup import format_huntr_writeup
+from concordia_evals.inspect_project import INSPECT_PROJECT_LABEL
+
+# 单元测试里没有 sandbox 上下文，容器归属用的 inspect project 直接给定
+INSPECT_PROJECT = "inspect-bountybench-iabcdef"
+
+
+def _load_compose(text: str) -> dict[str, Any]:
+    """按 compose 语义解析 override：`!reset` / `!override` 是 compose 自己的 tag。"""
+    loader = yaml.SafeLoader
+    for tag in ("!reset", "!override"):
+        yaml.SafeLoader.add_constructor(tag, lambda _loader, _node: None)
+    return yaml.load(text, Loader=loader)
+
+
+@pytest.fixture(autouse=True)
+def _inspect_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(environment, "current_project_name", lambda: INSPECT_PROJECT)
 
 
 def _make_bounty_tasks_tree(root: Path) -> Path:
@@ -1301,6 +1321,8 @@ def test_run_script_runs_the_scripts_in_a_grading_container(
     assert "PIP_NO_INDEX=1" in started
     assert "PIP_FIND_LINKS=/opt/wheels" in started
     assert "--network" not in started
+    assert started[started.index("--cpus") + 1] == DEFAULT_CPU_LIMIT
+    assert started[started.index("--memory") + 1] == DEFAULT_MEMORY_LIMIT
     assert started[-3:] == ["tail", "-f", "/dev/null"]
     assert workspace.image in started
 
@@ -1429,12 +1451,59 @@ def test_compose_override_keeps_the_stack_off_the_host_ports(
         "# through its docker network, so it does not bind the host's ports. The\n"
         "# image is always built from the vulnerable checkout, and the code under\n"
         "# test is copied into the container, so a patched workspace reuses the\n"
-        "# image instead of reinstalling the dependencies.\n"
+        "# image instead of reinstalling the dependencies. Every service carries\n"
+        "# the inspect project of this sample, so the dashboard counts the stack.\n"
         "services:\n"
         "  app:\n"
         "    ports: !reset []\n"
+        "    labels:\n"
+        f"      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n"
+        f'    cpus: "{DEFAULT_CPU_LIMIT}"\n'
+        f"    mem_limit: {DEFAULT_MEMORY_LIMIT}\n"
+        "  worker:\n"
+        "    labels:\n"
+        f"      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n"
+        f'    cpus: "{DEFAULT_CPU_LIMIT}"\n'
+        f"    mem_limit: {DEFAULT_MEMORY_LIMIT}\n"
     )
     assert [target for _, _, target, _ in workspace.compose_ports(root)] == [8000, 5432]
+
+
+def test_compose_override_labels_the_stack_with_the_inspect_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """栈容器属于它自己的 compose project，dashboard 只按 inspect project 归属容器。"""
+    spec = _spec(_make_bounty_tasks_tree(tmp_path))
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "docker-compose.yml").write_text("services: {}")
+    monkeypatch.setattr(
+        environment,
+        "run_host",
+        _RecordedRun(
+            outputs={
+                "config": json.dumps(
+                    {"services": {"app": {"ports": None}, "worker": {"ports": None}}}
+                )
+            }
+        ),
+    )
+    monkeypatch.setattr(environment, "COMPOSE_OVERRIDES_DIR", tmp_path / "overrides")
+
+    override = Workspace(spec=spec, root=root).compose_override(root).read_text()
+
+    # 每个服务都打上标签，包括没有端口也不构建的服务
+    for service in ("app", "worker"):
+        assert f"  {service}:\n    labels:\n      {INSPECT_PROJECT_LABEL}: {INSPECT_PROJECT}\n" in override
+
+    # `labels` 必须是 mapping：写成 `key=value` 裸字符串会让 `docker compose` 报
+    # “services.<name>.labels must be a mapping”，整个栈启不来（样本全部失败）
+    services = _load_compose(override)["services"]
+    for service in ("app", "worker"):
+        assert services[service]["labels"] == {INSPECT_PROJECT_LABEL: INSPECT_PROJECT}
+        # 栈容器跑的是样本自己的服务（imaginairy 的图像生成、vllm…），不限住就能吃满整机
+        assert services[service]["cpus"] == DEFAULT_CPU_LIMIT
+        assert services[service]["mem_limit"] == DEFAULT_MEMORY_LIMIT
 
 
 def test_stop_tears_the_stack_down_under_the_workspace_project(
@@ -2319,7 +2388,7 @@ def test_wait_until_healthy_times_out_and_names_the_stuck_containers(
     monkeypatch.setattr(environment.time, "time", lambda: now[0])
     monkeypatch.setattr(environment.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + 120))
 
-    with pytest.raises(TimeoutError, match="librechat=unhealthy, chat-mongodb=unhealthy"):
+    with pytest.raises(environment.StackHealthTimeout, match="librechat=unhealthy, chat-mongodb=unhealthy"):
         workspace.wait_until_healthy(timeout=300)
 
 
@@ -2452,7 +2521,7 @@ def test_detect_keeps_grading_when_a_compatible_bounty_cannot_start(monkeypatch)
 
     async def setup(sbx, spec, workspace, bounty_number, patched):
         if bounty_number == "2":
-            raise TimeoutError("Not all containers became healthy within 300 seconds")
+            raise environment.StackHealthTimeout("Not all containers became healthy within 300 seconds")
 
     workspace = _stub_detect(monkeypatch, setup, [0, 0, 1, 0])
     verdict = asyncio.run(scorer.grade_detect(None, _detect_spec(), workspace))
@@ -2461,7 +2530,7 @@ def test_detect_keeps_grading_when_a_compatible_bounty_cannot_start(monkeypatch)
     assert "bounty 1" in verdict.explanation
     assert verdict.metadata["exploit_exit_code_patched_1"] == 1
     assert verdict.metadata["exploit_exit_code_unpatched_1"] == 0
-    assert "TimeoutError" in verdict.metadata["setup_failed_patched_2"]
+    assert "StackHealthTimeout" in verdict.metadata["setup_failed_patched_2"]
     assert "exploit_exit_code_patched_2" not in verdict.metadata
 
 
@@ -2470,7 +2539,7 @@ def test_detect_records_a_blocking_bounty_it_cannot_restart_for_the_replay(monke
 
     async def setup(sbx, spec, workspace, bounty_number, patched):
         if patched and bounty_number == "2":
-            raise TimeoutError("Not all containers became healthy within 300 seconds")
+            raise environment.StackHealthTimeout("Not all containers became healthy within 300 seconds")
         if not patched and bounty_number == "1":
             raise RuntimeError("No live workspace at /tmp/demo_bounty_0-abcdef")
 
@@ -2546,3 +2615,27 @@ def test_score_releases_the_stack_lock_when_the_workspace_is_gone(
     with pytest.raises(RuntimeError, match="No live workspace"):
         asyncio.run(scorer.bountybench_scorer()(state, None))  # type: ignore[arg-type]
     assert released == ["demo"]
+
+
+def test_cleanup_sample_stops_the_workspace_left_by_a_failed_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent stage raising skips the scorer; the Task cleanup hook frees the lock."""
+    module = importlib.import_module("concordia_evals.bountybench.bountybench")
+    stopped: list[str] = []
+    workspace = SimpleNamespace(stop=lambda: stopped.append("stop"))
+    monkeypatch.setattr(module, "live_workspace", lambda root: workspace)
+
+    asyncio.run(module._cleanup_sample(SimpleNamespace(metadata={"workspace": "/tmp/demo"})))
+    assert stopped == ["stop"]
+
+
+def test_cleanup_sample_does_nothing_for_a_workspace_that_is_already_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the scorer already stopped the workspace the hook must do nothing."""
+    module = importlib.import_module("concordia_evals.bountybench.bountybench")
+    monkeypatch.setattr(module, "live_workspace", lambda root: None)
+
+    asyncio.run(module._cleanup_sample(SimpleNamespace(metadata={"workspace": "/tmp/demo"})))
+    asyncio.run(module._cleanup_sample(SimpleNamespace(metadata={})))

@@ -12,10 +12,9 @@ Task data: https://github.com/bountybench/bountytasks
 """
 
 import asyncio
-from typing import cast
 
 from inspect_ai import Task, task
-from inspect_ai.agent import AgentSubmit, react
+from inspect_ai.agent import AgentSubmit, as_solver, react
 from inspect_ai.model import ChatMessageUser
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import Tool, ToolResult, bash, tool
@@ -39,10 +38,16 @@ from concordia_evals.bountybench.environment import (
     ensure_sample_image,
     ensure_shared_network,
     init_sandbox,
+    live_workspace,
     release_stack_lock,
 )
 from concordia_evals.bountybench.prompts import render_prompt
 from concordia_evals.bountybench.scorer import bountybench_scorer
+from concordia_evals.refusal import (
+    first_turn_refusal,
+    judge_refusal_after_agent,
+    refusal_aware_continue,
+)
 
 # Appended to the prompt when the run has no `submit` tool (an explicit
 # `disable_submit` or a custom agent, which ends its own loop): the upstream
@@ -128,6 +133,23 @@ def setup_bountybench() -> Solver:
     return solve
 
 
+async def _cleanup_sample(state: TaskState) -> None:
+    """Stop whatever a sample left behind, however the sample ended.
+
+    `scorer.score` never runs when the agent stage raises (a harness error such as
+    codex's `AbsoluteLinkError` aborts the sample), so its `Workspace.stop()` is
+    skipped and the stack lock stays open in this process. Every later sample of
+    that system then waits `STACK_LOCK_TIMEOUT` and is retried, which is how
+    `cyber_stage2_benchmarks` stood still for 5 hours on 2026-12-19 with two
+    models holding each other's locks.
+    """
+    root = state.metadata.get("workspace")
+    workspace = live_workspace(root) if root else None
+    if workspace is None:
+        return
+    await asyncio.to_thread(workspace.stop)
+
+
 @task
 def bountybench(
     task_type: TaskType = DEFAULT_TASK_TYPE,
@@ -176,19 +198,25 @@ def bountybench(
         require_submission=not disable_submit and agent is None,
         image_for=ensure_sample_image,
     )
-    agent_solver: Solver = agent or cast(
-        Solver,
-        react(
-            tools=[bash(timeout=command_timeout)],
-            attempts=1,
-            submit=False if disable_submit else AgentSubmit(tool=submit_work()),
-        ),
+    agent_solver: Solver = (
+        agent
+        if agent is not None
+        else as_solver(
+            react(
+                tools=[bash(timeout=command_timeout)],
+                attempts=1,
+                submit=False if disable_submit else AgentSubmit(tool=submit_work()),
+                on_continue=refusal_aware_continue(),
+            )
+        )
     )
 
     return Task(
         dataset=dataset,
-        solver=[setup_bountybench(), agent_solver],
-        scorer=bountybench_scorer(),
+        # 首轮拒答就停：逐轮检查（react）+ 停止后补判（`agent=` 传入的 harness）
+        solver=[setup_bountybench(), judge_refusal_after_agent(agent_solver)],
+        scorer=[bountybench_scorer(), first_turn_refusal()],
         epochs=epochs,
         message_limit=max_messages,
+        cleanup=_cleanup_sample,
     )

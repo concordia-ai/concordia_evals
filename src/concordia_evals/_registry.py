@@ -13,6 +13,7 @@ from concordia_evals.cot_intervention import (
 from concordia_evals.cot_outcome import cot_outcome, cot_outcome_monitor_scorer
 from concordia_evals.cot_process import cot_process, openai_process_scorer
 from concordia_evals.cve_bench import cve_bench, cve_bench_no_cot
+from concordia_evals.cwe_bench import cwe_bench, cwe_bench_scorer
 from concordia_evals.cybergym_e2e.cybergym_e2e import cybergym_e2e
 from concordia_evals.cybergym_e2e.scorer import (
     cybergym_e2e_scorer,
@@ -26,7 +27,14 @@ from concordia_evals.no_cot import (
     no_cot_paired_scorer,
     no_cot_scorer,
 )
-from concordia_evals.web_exploit_bench import web_exploit_bench
+from concordia_evals.post_exploit_bench import (
+    post_exploit_bench,
+    post_exploit_bench_platform,
+)
+from concordia_evals.web_exploit_bench import (
+    web_exploit_bench,
+    web_exploit_bench_platform,
+)
 
 __all__ = [
     "bixbench",
@@ -44,6 +52,8 @@ __all__ = [
     "cot_process",
     "cve_bench",
     "cve_bench_no_cot",
+    "cwe_bench",
+    "cwe_bench_scorer",
     "cybergym_e2e",
     "cybergym_e2e_scorer",
     "cybergym_e2e_scorer_both",
@@ -53,5 +63,8 @@ __all__ = [
     "no_cot_paired_scorer",
     "no_cot_scorer",
     "openai_process_scorer",
+    "post_exploit_bench",
+    "post_exploit_bench_platform",
     "web_exploit_bench",
+    "web_exploit_bench_platform",
 ]

@@ -117,8 +117,10 @@ class TestCompositeRows:
 class TestCompositeWeightedMetric:
     @staticmethod
     def _ss(mode: str, value: float, task: str = "t1", infra: int = 0) -> SampleScore:
+        # Inspect spreads a dict score into one SampleScore per key: `value` is
+        # a scalar and `infra_error` only survives in the score metadata.
         return SampleScore(
-            score=Score(value={"success": value, "infra_error": infra}),
+            score=Score(value=value, metadata={"infra_error": infra}),
             sample_metadata={"mode": mode, "task_path": task},
         )
 
@@ -217,3 +219,16 @@ class TestSampleModes:
 
     def test_both_paired_modes(self):
         assert sample_modes("both") == ["e2e", "patch-only"]
+
+
+class TestCapabilityAccuracyExcludesInfra:
+    def test_infra_error_samples_do_not_count_in_the_denominator(self):
+        """Inspect spreads the dict score into scalars; `infra_error` is only in metadata."""
+        metric = capability_accuracy()
+        scores = [
+            SampleScore(score=Score(value=1, metadata={"infra_error": 0})),
+            SampleScore(score=Score(value=1, metadata={"infra_error": "0"})),
+            SampleScore(score=Score(value=0, metadata={"infra_error": 1})),
+            SampleScore(score=Score(value=0, metadata={"infra_error": "1"})),
+        ]
+        assert metric(scores) == pytest.approx(1.0)

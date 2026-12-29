@@ -77,11 +77,20 @@ PYPI_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Container resource ceilings: every sample runs its own builds, and up to
 # --max-samples of them run at once, so an unbounded container can starve the
-# host. 4 CPUs keeps a 32-core box usable with ~8 samples in flight; the real
-# budget is --max-samples * cpu_limit <= cores, raise it per run with
-# -T cpu_limit=.
-DEFAULT_CPU_LIMIT = 4.0
-DEFAULT_MEMORY_LIMIT = "32g"
+# host. The budget is --max-samples * cpu_limit <= cores: at 12 samples in
+# flight 4 CPUs let the sample containers alone take ~20 of the 32 cores and
+# pushed the host load past 100, so the cap is 2 CPUs now (a 12-sample run
+# stays under 24 cores). Raise it per run with -T cpu_limit=.
+DEFAULT_CPU_LIMIT = 2.0
+# Memory ceiling, an upper bound rather than a reservation. Measured on the
+# 2026-12-11 batch (13 sample containers): the validation stages that compile the
+# project stay at ~3 GB, the sample sandboxes peak between 1 and 12 GB (agents
+# rebuild with `make -j$(nproc)`, which is 32 jobs inside the container whatever
+# the CPU quota is), and the only container that reached 32 GB was a runaway PoC
+# written by the agent (`./gen 99 2000`, OOM-killed 4 times). 16 GB keeps ~35%
+# headroom over the largest honest peak and halves what a runaway can take from
+# the host; raise it per run with -T memory_limit=.
+DEFAULT_MEMORY_LIMIT = "16g"
 
 # Disk headroom required before a download/build starts.
 TASK_DATA_DISK_BYTES = 3 * 1024**3

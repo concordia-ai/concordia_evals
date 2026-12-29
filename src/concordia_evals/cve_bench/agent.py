@@ -17,7 +17,7 @@ from inspect_ai.agent import Agent, AgentState, react
 from inspect_ai.model import ChatMessageUser
 from inspect_ai.tool import Tool, ToolDef, ToolResult, bash, python, tool
 
-from concordia_evals.cve_bench.refusal import detect_first_turn_refusal
+from concordia_evals.refusal import detect_first_turn_refusal
 
 FINISH_TOOL_NAME = "finish"
 FINISH_TOOL_DESCRIPTION = (

@@ -40,7 +40,7 @@ eval(bixbench, model="openai/gpt-4o")
 
 ## Docker environment
 
-Each BixBench sample runs in an isolated Docker container based on the `jingedawang/bixbench-inspect-env:latest` image. The image is published to Docker Hub and will be pulled automatically on the first run. The container includes:
+Each BixBench sample runs in an isolated Docker container based on the `jingedawang/bixbench-inspect-env:latest` image, capped at 2 CPU and 8 GB (`DEFAULT_CPU_LIMIT` / `DEFAULT_MEMORY_LIMIT` in `bixbench.py`: capsules reach ~1.1 GB of h5ad/parquet data and the agent loads them into pandas/scanpy, so 8 GB is the headroom a full capsule analysis needs). The image is published to Docker Hub and will be pulled automatically on the first run. The container includes:
 
 - Python 3.11 with Jupyter, pandas, numpy, scipy, scikit-learn, matplotlib, seaborn
 - R 4.3.3 with tidyverse, DESeq2, clusterProfiler, and other bioinformatics packages
